@@ -8,36 +8,44 @@ A Model Context Protocol (MCP) server providing Tesla vehicle analytics through 
 
 ---
 
-## ✨ What\'s New in v1.2.4 — Stability & Correctness Patch
+## ✨ What's New in v1.2.5 — Correctness + Performance Patch
 
-> **0 database changes**. Fixes **22 bugs** spanning SQL schema typos, timezone mis-bucketing, None/negative crashes, HTTP-mode performance, and cache safety. Every fix is a read-only SELECT text optimization or Python logic improvement — **`git pull` to upgrade, no migration or downtime**. No-database smoke test **80/80 passing** + 21 new REGRESSION-v1.2.4 assertions.
+> **0 database changes**. Fixes **7 HIGH-severity bugs** (data errors, unit mistakes, DST drift, cancellation deadlock), ships **6 performance optimizations** (async, parallel, cache, client reuse, debounced writes), and **5 consistency cleanups**. All changes are read-only SELECT text optimizations or Python logic improvements — **`git pull` to upgrade, no migration or downtime**. New `test_bugfixes.py` covers 19 groups / 36+ assertions, all passing.
 
-### 🔴 Key fixes
+### 🔴 Key fixes (7 HIGH bugs)
 
-- 🐛 **2 SQL schema typos** — `tesla_monthly_*` tools' `events` CTE wrongly referenced `drives.battery_level` (should be `p.battery_level` after JOIN positions); `get_charging_vintage_data` referenced the non-existent `cp.outside_temp_avg` (recovered via `LEFT JOIN LATERAL positions` ordered by time). Both crash with `column does not exist` on a real DB.
-- 🕐 **Timezone mis-bucketing** — `tesla_monthly_report`'s month boundaries used naive datetime (±14h shift for non-UTC users); `tesla_monthly_summary`'s `date_trunc('month', ...)` depended on PG session TZ. Both now bind `USER_TZ`.
-- ⚡ **B1 event-loop blocking** — 38 async tools called sync psycopg2 directly, serializing all HTTP-mode concurrency. Added 4 async wrappers (`asyncio.to_thread`); migrated 64 DB call sites.
-- 🚦 **B2 cache stampede** — `_cached_result` let N concurrent cold callers all run the same expensive aggregate. Added per-key `asyncio.Future` single-flight.
+- 🏎️ **`tesla_live` speed unit wrong** — TeslaMate stores km/h; the old code treated it as m/s, so 100 km/h real speed reported as **360 km/h** (3.6× inflated). Now uses km/h directly; imperial goes through `0.621371`.
+- 🔋 **NULL range endpoints produced fake energy** — Multiple tools computed `(start - end) * kwh_per_km` with `or 0` coercion; one NULL endpoint produced `(400-0)*0.15 = 60 kWh` of phantom energy. Added `IS NOT NULL` predicates + `FILTER` clauses to 10 SQL aggregates; `tesla_drives` Python loop now uses `is None` to skip incomplete rows.
+- 🕐 **`end_date` DST drift** — 9 tools built the exclusive end boundary as `parse_date(end) + timedelta(days=1)`, which over-counts 1h on spring-forward (23h) days and under-counts 1h on fall-back (25h) days. New `_next_local_day()` helper computes the next local calendar date then re-parses — DST-safe.
+- 📊 **Monthly vampire misclassified long drives as parked drain** — `_monthly_report_compute` / `tesla_monthly_summary` lost the `kind` column from the `events` CTE; a 10h drive_end → drive_start pair (with 20% battery drop) was counted as vampire. Added `kind='drive_end' AND next_kind IN (...)` filter; hardcoded 8h/168h replaced with `%s` params.
+- 📅 **`persona_status` ignored `year/month` end** — Computed `start` and `end` but every SQL only used `start_date >= cutoff`. Added `FILTER ... AND start_date < end_boundary` to all 3 queries; state intervals clipped to `[start, end]`.
+- 📍 **`location_history` reported span, not cumulative stay** — `MAX(date) - MIN(date)` reported ~120h for "Mon 1h + Fri 1h". Replaced with `LAG()` + intra-cluster `SUM(stay_seconds)`.
+- 🔒 **`_cached_result` was not cancellation-safe** — Leader cancellation left the shared future pending forever → follower deadlock. Follower cancellation propagated to the future → leader's `set_result` raised `InvalidStateError`. Now uses `except BaseException` + follower wraps in `asyncio.shield(inflight)`.
 
-### 📋 22 fixes by category
+### ⚡ Performance optimizations (6)
 
-| Category | Count | Highlights |
-|---|---|---|
-| **SQL schema typos** | 2 | `d.battery_level`, `cp.outside_temp_avg` |
-| **Timezone / None / negative** | 5 | monthly_report TZ, monthly_summary TZ, weather None, charging_by_location neg days, narrative multi-year window |
-| **Crash fixes** | 4 | 9 tools `days=None` + 2 downstream `None*float` (found via smoke) |
-| **Data correctness** | 2 | savings monthly estimate, vintage temperature |
-| **🔴 High severity (B1–B4)** | 4 | event-loop, cache stampede, silent-zero energy, 3 tools without validation |
-| **🟡 Medium (B5–B11)** | 5 | QWeather lock cross-loop/eviction, broken conn, pool exhausted, cache version, ROUTINE leak, narrative LIMIT |
-| **🟢 Cleanup (B10, B12–B15)** | 4 | memory leak, TZ, dead cols, extra round-trip |
+- **`_savings_compute._merge` async** — Nested sync function blocked the event loop; 30s `statement_timeout` froze the entire MCP server. Now `async def _merge` + `_query_one_async`.
+- **`TESLA_DB_MAXCONN` env actually works** — Hardcoded `maxconn=8` misled operators (the error message even told them to raise `TESLA_DB_MAXCONN`). Now reads env (`maxconn` + `minconn` both supported).
+- **13 expensive tools cached** — `tesla_vampire_drain` / `tesla_driving_score` / `tesla_location_history` / `tesla_state_history` / `tesla_tpms_history` / `generate_monthly_driving_report` (24h historical / 5min current month) / `check_driving_achievements` / `check_daily_quest` / `get_driver_profile` / `get_charging_vintage_data` / `generate_weekend_blindbox` / `generate_travel_narrative_context` / `get_longest_trip_on_single_charge` / `calculate_eco_savings_vs_icev` all wrapped in `_cached_result(_vkey(...), ttl=...)`.
+- **QWeather `asyncio.gather` parallel** — 5 parking spots in `tesla_vampire_drain` + 60 samples × 2 calls in `tesla_efficiency_by_weather` moved from serial to parallel. **Measured 5× speedup** (serial 0.51s → parallel 0.10s).
+- **`httpx.AsyncClient` module-level singleton** — 5 call sites (AMAP / QWeather ×3 / Nominatim) each rebuilt a client → 50-200ms TCP/TLS handshake per call. Extracted `_get_http_client()`, saves ~100ms per QWeather call.
+- **geocode cache compact JSON + debounced writes** — Every miss rewrote 150KB with `indent=2`. Now `separators=(",", ":")` (~40% smaller) + `threading.Timer` 1s debounce coalescing bursts. `atexit` safety net.
+
+### 🔧 Consistency cleanup (R-M1 ~ R-M5)
+
+- Hardcoded `3650` in `tesla_charges` / `persona_status` replaced with `MAX_LOOKBACK_DAYS` constant — `TESLA_MAX_LOOKBACK_DAYS` env now applies everywhere.
+- 5 vampire-drain sites share `_VAMPIRE_EVENTS_CTE` / `_VAMPIRE_ORDERED_CTE` / `_VAMPIRE_MATCH_FILTER` constants. Eliminates 4× UNION-ALL duplication and 2× f-string SQL interpolation of `VAMPIRE_MIN_HOURS`/`MAX_HOURS` (now `%s`-bound).
+- `tesla_version`'s `tool_count` fallback updated from `36` to `38`.
+- `tesla_charging_by_location(days=-30)` now returns `❌ days must be >= 0` instead of silently scanning the whole table.
+- 4 silent `except Exception: pass` sites narrowed to specific exception classes (`FileNotFoundError`/`PackageNotFoundError`/`psycopg2.Error`/etc).
 
 ### 🔄 Deploy
 
 ```bash
-docker pull ghcr.io/6547709/teslamate-mcp:1.2.4   # or :latest (now points to v1.2.4)
+docker pull ghcr.io/6547709/teslamate-mcp:1.2.5   # or :latest (now points to v1.2.5)
 ```
 
-Multi-arch image: linux/amd64 + linux/arm64. Full list in [CHANGELOG.md](CHANGELOG.md).
+Multi-arch image: **linux/amd64 + linux/arm64**. Full list in [CHANGELOG.md](CHANGELOG.md).
 
 <details>
 <summary>📜 v1.2.3 energy-categorisation (click to expand)</summary>
@@ -183,9 +191,15 @@ services:
 
       # ── Server Mode ────────────────────────────────────────
       - MCP_TRANSPORT=streamable-http   # stdio = CLI, streamable-http = container
-      - HTTP_HOST=0.0.0.0              # Bind address
+      - HTTP_HOST=0.0.0.0              # Bind address (⚠️ put behind reverse proxy with auth)
       - HTTP_PORT=8080                 # HTTP port inside container
       # - MCP_DEBUG=false              # Set true for verbose logging
+
+      # ── Database connection pool (v1.2.5) ─────────────────
+      # - TESLA_DB_MAXCONN=8              # Pool max (default 8, scale with concurrency)
+      # - TESLA_DB_MINCONN=2              # Pool min (default 2)
+      # - TESLA_DB_POOL_RETRY_WINDOW_SEC=2.0  # Pool-exhaustion retry window
+      # - TESLA_DB_POOL_RETRY_SLEEP_SEC=0.05  # Retry step
 
       # ── Timezone ───────────────────────────────────────────
       - TIMEZONE=Asia/Shanghai          # IANA timezone (e.g. Asia/Shanghai, America/Los_Angeles)
@@ -212,6 +226,19 @@ services:
       # ── TPMS Thresholds (Optional) ────────────────────────
       # - TESLA_TPMS_MIN_THRESHOLD=2.5  # Low pressure warning (bar)
       # - TESLA_TPMS_MAX_THRESHOLD=3.5  # High pressure warning (bar)
+
+      # ── Vampire / Camping Thresholds (Optional) ───────────
+      # - TESLA_VAMPIRE_MIN_HOURS=8     # Min parked interval to flag (hours)
+      # - TESLA_VAMPIRE_MAX_HOURS=168   # Max parked interval (hours)
+      # - TESLA_VAMPIRE_WEATHER_MAX=5   # Drain events with weather lookup (v1.2.3+)
+      # - TESLA_CAMPING_KWH_PER_HOUR=0.8 # Camping threshold (kWh/h, 75 kWh ref)
+
+      # ── Performance / Cache (v1.2.5) ───────────────────────
+      # - TESLA_LIMIT_NARRATIVE=500       # Max drives returned by narrative
+      # - TESLA_ROUTINE_CACHE_MAX=256     # Routine address cache cap
+      # - TESLA_GEOCODE_CACHE_MAX=1000    # Persistent geocode cache cap
+      # - TESLA_GEOCODE_CACHE_DEBOUNCE_SEC=1.0  # Disk-write debounce (v1.2.5)
+      # - TESLA_MAX_LOOKBACK_DAYS=3650    # Unified max look-back days
 
       # ── Third-party APIs (Optional) ⚠️ PLACEHOLDERS — use YOUR OWN! ──
       # AMAP (高德): better Chinese-address geocoding for tesla_trip_cost

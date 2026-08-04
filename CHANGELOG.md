@@ -165,6 +165,22 @@ Correctness + performance patch release — **0 database changes**. Fixes **7 HI
 
 - **数据库访问仍然 100% 只读**。本版本共修改 ~743 行代码 + 新增 ~237 行测试代码，0 处 INSERT/UPDATE/DELETE/CREATE/ALTER/DROP/commit/rollback。
 
+#### 一致性收尾（R-M1 ~ R-M5，2026-08-04 追加）
+
+- **R-M1** `tesla_charges` 和 `get_vehicle_persona_status` 的 `days > 3650` 硬编码检查改为引用 `MAX_LOOKBACK_DAYS` 常量，`TESLA_MAX_LOOKBACK_DAYS` env 真正全工具生效。
+- **R-M2** 5 处吸血鬼事件 CTE（4 个简单 + 1 个带坐标）抽取为共享常量 `_VAMPIRE_EVENTS_CTE` / `_VAMPIRE_EVENTS_CTE_WITH_COORDS` / `_VAMPIRE_ORDERED_CTE` / `_VAMPIRE_MATCH_FILTER`。消除 4× UNION ALL 重复，并把 2 处 `f"...{VAMPIRE_MIN_HOURS}..."` 字符串插值改为 `%s` 参数化绑定（堵 SQL 注入面）。
+- **R-M3** `tesla_version` 的 `tool_count` fallback 从 `36` 改为 `38`（与实际 `@mcp.tool()` 注册数对齐）。
+- **R-M4** `tesla_charging_by_location` 入口校验 `days < 0`（之前 `-30` 静默扫描全表），现在返回 `❌ days must be >= 0 (0 = all time)`。
+- **R-M5** 收窄 4 处 `except Exception` 到具体异常类：
+  - `_detect_version` → `(FileNotFoundError, SubprocessError, OSError)`
+  - `importlib.metadata` × 2 → `PackageNotFoundError`
+  - `_put_conn_safe` → `(OSError, psycopg2.Error)`
+  - `tesla_live` 地理围栏 → `(psycopg2.Error, ValueError, KeyError, AttributeError)`
+
+#### 测试
+
+- `test_bugfixes.py` 扩展到 **19 个测试组 / 36+ 断言**，覆盖所有 bug fix、优化与 R-M 收尾。无 fastmcp/DB 依赖即可运行。
+
 ---
 
 ### English
