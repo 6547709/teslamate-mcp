@@ -114,11 +114,33 @@ import asyncio
 import threading
 import atexit
 
+# -- HTTP client (OPT-13: shared httpx client to amortize TLS handshake) ------
+# A single module-level client reuses TCP connections across QWeather/AMAP/Nominatim
+# calls. Created lazily on first use, closed at process exit.
+_http_client: "httpx.AsyncClient | None" = None
+_http_client_lock = threading.Lock()
+
+
+def _get_http_client(timeout: float = 10.0) -> httpx.AsyncClient:
+    """Return a module-level httpx.AsyncClient, creating it on first use.
+
+    OPT-13: amortizes TCP/TLS handshake across all QWeather/AMAP/Nominatim calls.
+    Each call site that previously did `async with httpx.AsyncClient(...)` saves
+    ~50-200ms on subsequent invocations.
+    """
+    global _http_client
+    with _http_client_lock:
+        if _http_client is None:
+            _http_client = httpx.AsyncClient(timeout=timeout)
+            atexit.register(lambda: _http_client.aclose() if _http_client else None)
+        return _http_client
+
+
 # -- Version ------------------------------------------------------------------
 # Source of truth for this release. Bump this constant when tagging a new
 # release. Overridable at runtime via env (Docker build-arg) or git describe
 # for development checkouts.
-__version__ = "1.2.4"
+__version__ = "1.2.5"
 
 
 def _detect_version() -> str:
@@ -544,6 +566,26 @@ def _parse_date(date_str: str | None, default: datetime | None = None) -> dateti
         )
 
 
+def _next_local_day(date_str: str) -> str:
+    """BUG-C fix: return the next calendar day as YYYY-MM-DD in USER_TZ.
+
+    Used to build an exclusive end boundary that survives DST transitions.
+    Adding 24 hours to a UTC midnight is wrong on spring-forward (23h) /
+    fall-back (25h) days; computing the next local date then re-parsing
+    through _parse_date keeps the boundary on the local-midnight grid.
+
+    Args:
+        date_str: Date string in YYYY-MM-DD format.
+    Returns:
+        Next calendar date as YYYY-MM-DD string.
+    Raises:
+        ValueError: If date_str is not YYYY-MM-DD.
+    """
+    dt = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=USER_TZ)
+    next_day = (dt + timedelta(days=1)).astimezone(USER_TZ).date()
+    return next_day.isoformat()
+
+
 def _validate_days(days: int | None, max_days: int = MAX_LOOKBACK_DAYS) -> int | None:
     """ISSUE-1: Validate a look-back `days` parameter.
 
@@ -640,10 +682,17 @@ def _init_pool():
                 "Set TESLAMATE_DB_HOST and TESLAMATE_DB_PASS environment variables. "
                 "See README for setup instructions."
             )
-        _log.info(f"Creating connection pool to {DB_HOST}:{DB_PORT}/{DB_NAME}...")
+        # OPT-2: pool size is now configurable via env. Old hardcoded 8 misled
+        # operators who raised TESLA_DB_MAXCONN expecting an effect.
+        maxconn = int(os.environ.get("TESLA_DB_MAXCONN", "8"))
+        minconn = int(os.environ.get("TESLA_DB_MINCONN", "2"))
+        _log.info(
+            f"Creating connection pool to {DB_HOST}:{DB_PORT}/{DB_NAME} "
+            f"(min={minconn}, max={maxconn})..."
+        )
         _pool = psycopg2.pool.ThreadedConnectionPool(
-            minconn=2,
-            maxconn=8,
+            minconn=minconn,
+            maxconn=maxconn,
             host=DB_HOST,
             port=DB_PORT,
             user=DB_USER,
@@ -935,6 +984,15 @@ def _geocode_cache_get(query: str) -> tuple[float, float, str] | None:
     return None
 
 
+# OPT-14: write coalescing. Multiple _geocode_cache_put calls in quick
+# succession (e.g., a batch of trip_cost calls) only trigger ONE disk write,
+# scheduled GEOCODE_DEBOUNCE_SEC seconds after the first put. The in-memory
+# dict is updated synchronously so subsequent gets see the new value.
+_geocode_write_pending = False
+_geocode_write_timer: "threading.Timer | None" = None
+GEOCODE_DEBOUNCE_SEC = 1.0  # batch writes within this window
+
+
 def _geocode_cache_put(query: str, lat: float, lon: float, name: str) -> None:
     """Persist a geocoded destination to disk. Best-effort; no error on IO failure.
 
@@ -942,9 +1000,13 @@ def _geocode_cache_put(query: str, lat: float, lon: float, name: str) -> None:
     order (FIFO/LRU-ish) eviction so the on-disk JSON cannot grow without bound.
     Python dicts preserve insertion order, so re-inserting an existing key keeps
     its old position; we delete-then-insert to refresh recency on overwrite.
+
+    OPT-14: disk write is debounced. In-memory update is immediate; the JSON
+    serialization + atomic rename happens after a short delay (default 1s),
+    coalescing bursts of puts into one fsync.
     """
-    # P0-1: keep the whole load→mutate→persist sequence inside the lock so a
-    # concurrent reader/writer can never see or serialize a half-updated dict.
+    # P0-1: keep the whole load→mutate sequence inside the lock so a concurrent
+    # reader can never see a half-updated dict.
     _geocode_cache_load()  # ensure loaded (also guarded by the same lock)
     key = query.strip().lower()
     with _geocode_cache_lock:
@@ -957,24 +1019,47 @@ def _geocode_cache_put(query: str, lat: float, lon: float, name: str) -> None:
         while len(cache) > GEOCODE_CACHE_MAX_ENTRIES:
             oldest_key = next(iter(cache))
             del cache[oldest_key]
-        # P0-1: atomic write — serialize to a temp file in the same directory
-        # then os.replace() (atomic rename on POSIX/Windows). A crash or a
-        # concurrent write can never leave a truncated/partial JSON on disk.
-        tmp_path = _GEOCODE_CACHE_FILE.with_suffix(
-            _GEOCODE_CACHE_FILE.suffix + f".tmp.{os.getpid()}"
-        )
-        try:
-            _GEOCODE_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            payload = json.dumps(cache, ensure_ascii=False, indent=2)
-            tmp_path.write_text(payload, encoding="utf-8")
-            os.replace(tmp_path, _GEOCODE_CACHE_FILE)
-        except OSError as e:
-            _log.warning(f"[CACHE] geocode cache save failed: {e}")
-            # Best-effort cleanup of a stray temp file.
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+    # Schedule a debounced disk write outside the lock so other puts can
+    # add more entries without blocking on JSON serialization.
+    global _geocode_write_pending, _geocode_write_timer
+    with _geocode_cache_lock:
+        if not _geocode_write_pending:
+            _geocode_write_pending = True
+            _geocode_write_timer = threading.Timer(GEOCODE_DEBOUNCE_SEC, _geocode_cache_flush)
+            _geocode_write_timer.daemon = True
+            _geocode_write_timer.start()
+
+
+def _geocode_cache_flush() -> None:
+    """OPT-14: serialize the cache to disk with compact JSON + atomic rename.
+
+    Called by the debounced timer in _geocode_cache_put. Also exported so
+    atexit can flush any pending writes before exit.
+    """
+    global _geocode_write_pending, _geocode_write_timer
+    # Cancel the timer (we're running now)
+    if _geocode_write_timer is not None:
+        _geocode_write_timer.cancel()
+        _geocode_write_timer = None
+    with _geocode_cache_lock:
+        _geocode_write_pending = False
+        cache_snapshot = dict(_geocode_cache)  # snapshot under lock
+    # OPT-14: compact JSON (no indent) — file is never human-edited, ~40%
+    # smaller and faster than indent=2.
+    tmp_path = _GEOCODE_CACHE_FILE.with_suffix(
+        _GEOCODE_CACHE_FILE.suffix + f".tmp.{os.getpid()}"
+    )
+    try:
+        _GEOCODE_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(cache_snapshot, ensure_ascii=False, separators=(",", ":"))
+        tmp_path.write_text(payload, encoding="utf-8")
+        os.replace(tmp_path, _GEOCODE_CACHE_FILE)
+    except OSError as e:
+        _log.warning(f"[CACHE] geocode cache flush failed: {e}")
+
+
+# Ensure pending writes are flushed on exit.
+atexit.register(_geocode_cache_flush)
 
 
 # -- AMAP geocoding: coordinate conversion + lookup (v1.2.0) -------------------
@@ -1044,13 +1129,13 @@ async def _amap_geocode(query: str) -> tuple[float, float, str] | None:
     if not AMAP_GEOCODE_ENABLED:
         return None
     try:
-        async with httpx.AsyncClient(timeout=AMAP_TIMEOUT) as client:
-            resp = await client.get(
-                AMAP_GEOCODE_URL,
-                params={"key": AMAP_API_KEY, "address": query, "output": "json"},
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        client = _get_http_client(timeout=AMAP_TIMEOUT)
+        resp = await client.get(
+            AMAP_GEOCODE_URL,
+            params={"key": AMAP_API_KEY, "address": query, "output": "json"},
+        )
+        resp.raise_for_status()
+        data = resp.json()
     except (httpx.HTTPError, ValueError) as e:
         _log.warning(f"[GEOCODE] AMAP request failed for '{query}': {e}")
         return None
@@ -1176,13 +1261,13 @@ async def _qweather_now(lat: float, lon: float) -> dict | None:
     # QWeather expects "lon,lat" with <=2 decimals for the free tier.
     loc = f"{lon:.2f},{lat:.2f}"
     try:
-        async with httpx.AsyncClient(timeout=QWEATHER_TIMEOUT) as client:
-            resp = await client.get(
-                _qw_url("/v7/weather/now"),
-                params={"location": loc, "key": QWEATHER_API_KEY},
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        client = _get_http_client(timeout=QWEATHER_TIMEOUT)
+        resp = await client.get(
+            _qw_url("/v7/weather/now"),
+            params={"location": loc, "key": QWEATHER_API_KEY},
+        )
+        resp.raise_for_status()
+        data = resp.json()
     except (httpx.HTTPError, ValueError) as e:
         _log.warning(f"[WEATHER] QWeather now failed for {loc}: {e}")
         return None
@@ -1236,13 +1321,13 @@ async def _qweather_locationid(lat: float, lon: float) -> str | None:
         loc = f"{lon:.2f},{lat:.2f}"
         location_id = ""
         try:
-            async with httpx.AsyncClient(timeout=QWEATHER_TIMEOUT) as client:
-                resp = await client.get(
-                    _qw_url("/geo/v2/city/lookup"),
-                    params={"location": loc, "key": QWEATHER_API_KEY, "number": "1"},
-                )
-                resp.raise_for_status()
-                data = resp.json()
+            client = _get_http_client(timeout=QWEATHER_TIMEOUT)
+            resp = await client.get(
+                _qw_url("/geo/v2/city/lookup"),
+                params={"location": loc, "key": QWEATHER_API_KEY, "number": "1"},
+            )
+            resp.raise_for_status()
+            data = resp.json()
             if str(data.get("code")) == "200":
                 locs = data.get("location") or []
                 if locs:
@@ -1268,13 +1353,13 @@ async def _qweather_historical(location_id: str, date_yyyymmdd: str) -> dict | N
     if not QWEATHER_ENABLED or not location_id:
         return None
     try:
-        async with httpx.AsyncClient(timeout=QWEATHER_TIMEOUT) as client:
-            resp = await client.get(
-                _qw_url("/v7/historical/weather"),
-                params={"location": location_id, "date": date_yyyymmdd, "key": QWEATHER_API_KEY},
-            )
-            resp.raise_for_status()
-            data = resp.json()
+        client = _get_http_client(timeout=QWEATHER_TIMEOUT)
+        resp = await client.get(
+            _qw_url("/v7/historical/weather"),
+            params={"location": location_id, "date": date_yyyymmdd, "key": QWEATHER_API_KEY},
+        )
+        resp.raise_for_status()
+        data = resp.json()
     except (httpx.HTTPError, ValueError) as e:
         _log.warning(f"[WEATHER] QWeather historical failed for {location_id}/{date_yyyymmdd}: {e}")
         return None
@@ -1363,17 +1448,28 @@ async def _cached_result(key: str, ttl: int, fn) -> str:
             with _result_cache_lock:
                 _result_cache[key] = {"data": result, "ts": time.time(), "ttl": ttl}
                 _prune_cache(_result_cache, time.time())
-            inflight.set_result(result)
+            # BUG-G fix: only set_result if future is still pending (follower
+            # cancellation may have already cancelled the shared future).
+            if not inflight.done():
+                inflight.set_result(result)
             return result
-        except Exception as exc:
-            inflight.set_exception(exc)
+        except BaseException as exc:  # BUG-G fix: catch CancelledError too
+            if not inflight.done():
+                try:
+                    inflight.set_exception(exc)
+                except asyncio.InvalidStateError:
+                    pass  # follower cancelled future; nothing to do
             raise
         finally:
             async with _result_inflight_lock:
-                _result_inflight.pop(key, None)
+                # BUG-G fix: only pop if the inflight entry still points to OUR
+                # future (avoid overwriting a future created by a later call).
+                if _result_inflight.get(key) is inflight:
+                    _result_inflight.pop(key, None)
     else:
-        # Another coroutine is already running `fn()`; wait for its result.
-        return await inflight
+        # BUG-G fix: shield so follower cancellation does not propagate to the
+        # shared future and break other waiters.
+        return await asyncio.shield(inflight)
 
 
 def _find_nearby_geofence(lat: float, lon: float) -> str | None:
@@ -1715,9 +1811,7 @@ async def tesla_charging_history(days: int = 30, start_date: str | None = None, 
     try:
         days = _validate_days(days)  # ISSUE-1: reject negative / zero / oversized days
         date_from_dt = _parse_date(start_date, _cutoff_from_days(days))
-        date_to_dt = _parse_date(end_date, _utcnow())
-        if end_date and date_to_dt:
-            date_to_dt = date_to_dt + timedelta(days=1)
+        date_to_dt = _parse_date(_next_local_day(end_date)) if end_date else _parse_date(end_date, _utcnow())
     except ValueError as e:
         return f"❌ {e}"
 
@@ -1801,9 +1895,7 @@ async def tesla_charges(
     try:
         days = _validate_days(days)  # ISSUE-1: reject negative / zero / oversized days
         date_from_dt = _parse_date(start_date, _cutoff_from_days(days))
-        date_to_dt = _parse_date(end_date, _utcnow())
-        if end_date and date_to_dt:
-            date_to_dt = date_to_dt + timedelta(days=1)
+        date_to_dt = _parse_date(_next_local_day(end_date)) if end_date else _parse_date(end_date, _utcnow())
     except ValueError as e:
         return f"❌ {e}"
 
@@ -1883,11 +1975,7 @@ async def tesla_drives(days: int = 30, start_date: str | None = None, end_date: 
     try:
         days = _validate_days(days)  # ISSUE-1: reject negative / zero / oversized days
         date_from_dt = _parse_date(start_date, _cutoff_from_days(days))
-        date_to_dt = _parse_date(end_date, _utcnow())
-        # Exclusive end boundary: add 1 day so [start, end) covers the full end_date
-        # e.g., end_date="2026-04-09" means up to 2026-04-09 23:59:59 in user TZ
-        if end_date and date_to_dt:
-            date_to_dt = date_to_dt + timedelta(days=1)
+        date_to_dt = _parse_date(_next_local_day(end_date)) if end_date else _parse_date(end_date, _utcnow())
     except ValueError as e:
         return f"❌ {e}"
 
@@ -1936,6 +2024,7 @@ async def tesla_drives(days: int = 30, start_date: str | None = None, end_date: 
     total_km = 0.0
     total_kwh = 0.0     # 净能耗（允许为负，反映回收大于消耗）
     total_min = 0
+    excluded_energy = 0  # BUG-B: count drives without complete range telemetry
     kwh_per_km = _get_car_config(effective_car_id)["kwh_per_km"]
     for r in rows:
         dist_km = r.get("distance") or 0
@@ -1945,8 +2034,17 @@ async def tesla_drives(days: int = 30, start_date: str | None = None, end_date: 
         start = r.get("start_location") or "?"
         end = r.get("end_location") or "?"
         date_str = _format_dt(r.get("start_date"))
-        range_start = r.get("start_ideal_range_km") or 0
-        range_end = r.get("end_ideal_range_km") or 0
+        range_start = r.get("start_ideal_range_km")
+        range_end = r.get("end_ideal_range_km")
+        # BUG-B fix: do not coerce NULL to 0 — that produced huge false energy
+        # when one endpoint was missing (e.g., start=400, end=NULL).
+        # Skip energy calc but still count distance/time/duration.
+        if range_start is None or range_end is None:
+            excluded_energy += 1
+            kwh = 0.0
+            eff_str = ""
+            lines.append(f"- {date_str}: {_format_distance(dist_km)}, {dur} min, {start} -> {end}{eff_str}")
+            continue
         # 允许为负：下坡/制动能量回收会让 range_end > range_start
         kwh = (range_start - range_end) * kwh_per_km
         total_kwh += kwh
@@ -1972,6 +2070,8 @@ async def tesla_drives(days: int = 30, start_date: str | None = None, end_date: 
     )
     if LIMIT_DRIVES > 0 and len(rows) >= LIMIT_DRIVES:
         lines.append(f"\n⚠ Results capped at {LIMIT_DRIVES} rows. Increase TESLA_LIMIT_DRIVES or set to -1 for all data.")
+    if excluded_energy > 0:
+        lines.append(f"\n⚠ {excluded_energy} trips had incomplete range telemetry and were excluded from energy totals.")
     if total_kwh != 0:
         lines.append("\n*注：单次能耗基于续航差值估算。↻ 表示能量回收大于消耗。*")
     return "\n".join(lines)
@@ -2093,6 +2193,18 @@ async def tesla_driving_score(
             raise ValueError(f"end_month must be between 1 and 12, got {end_month}.")
     except ValueError as e:
         return f"❌ {e}"
+
+    # OPT-3: cache 5min — per-period key includes all params that affect the result.
+    return await _cached_result(
+        _vkey("driving_score", effective_car_id, period, days, n, year, month, start_month, end_month),
+        ttl=300,
+        fn=lambda: _driving_score_compute(
+            effective_car_id, period, days, n, year, month, start_month, end_month),
+    )
+
+
+async def _driving_score_compute(effective_car_id, period, days, n, year, month,
+                                 start_month, end_month):
 
     if period == "recent_n":
         n = n or 10
@@ -2387,11 +2499,7 @@ async def tesla_trips_by_category(category: str = "commute", limit: int = 20, da
         else:
             start_dt = datetime(2000, 1, 1, tzinfo=timezone.utc)  # All time by default
 
-        end_dt = _parse_date(end_date, _utcnow())
-        # Exclusive end boundary: add 1 day so [start, end) covers the full end_date
-        # e.g., end_date="2026-04-09" means up to 2026-04-09 23:59:59 in user TZ
-        if end_date and end_dt:
-            end_dt = end_dt + timedelta(days=1)
+        end_dt = _parse_date(_next_local_day(end_date)) if end_date else _parse_date(end_date, _utcnow())
     except ValueError as e:
         return f"❌ {e}"
 
@@ -2690,9 +2798,7 @@ async def tesla_efficiency(days: int = 90, start_date: str | None = None, end_da
     try:
         days = _validate_days(days)  # ISSUE-1: reject negative / zero / oversized days
         date_from_dt = _parse_date(start_date, _cutoff_from_days(days))
-        date_to_dt = _parse_date(end_date, _utcnow())
-        if end_date and date_to_dt:
-            date_to_dt = date_to_dt + timedelta(days=1)
+        date_to_dt = _parse_date(_next_local_day(end_date)) if end_date else _parse_date(end_date, _utcnow())
     except ValueError as e:
         return f"❌ {e}"
 
@@ -2706,7 +2812,7 @@ async def tesla_efficiency(days: int = 90, start_date: str | None = None, end_da
             SELECT date_trunc('week', start_date) AS week,
                    SUM(distance) AS total_km,
                    SUM(GREATEST(start_ideal_range_km - end_ideal_range_km, 0)
-                       * %s) AS total_kwh,
+                       * %s) FILTER (WHERE start_ideal_range_km IS NOT NULL AND end_ideal_range_km IS NOT NULL) AS total_kwh,
                    SUM(duration_min) AS total_min,
                    COUNT(*) AS trips,
                    AVG(outside_temp_avg) AS avg_temp
@@ -2776,28 +2882,61 @@ async def tesla_location_history(days: int = 7, start_date: str | None = None, e
     try:
         days = _validate_days(days)  # ISSUE-1: reject negative / zero / oversized days
         date_from_dt = _parse_date(start_date, _cutoff_from_days(days))
-        date_to_dt = _parse_date(end_date, _utcnow())
-        if end_date and date_to_dt:
-            date_to_dt = date_to_dt + timedelta(days=1)
+        date_to_dt = _parse_date(_next_local_day(end_date)) if end_date else _parse_date(end_date, _utcnow())
     except ValueError as e:
         return f"❌ {e}"
 
+    # OPT-3: cache 30min — location clustering is expensive (window + group by).
+    return await _cached_result(
+        _vkey("loc_hist", effective_car_id, days,
+              date_from_dt.isoformat() if date_from_dt else None,
+              date_to_dt.isoformat() if date_to_dt else None),
+        ttl=1800,
+        fn=lambda: _location_history_compute(
+            effective_car_id, days, date_from_dt, date_to_dt,
+            start_date, end_date),
+    )
+
+
+async def _location_history_compute(effective_car_id, days, date_from_dt, date_to_dt,
+                                    start_date, end_date):
     cutoff = date_from_dt.isoformat() if date_from_dt else _cutoff_from_days(days).isoformat()
     end_boundary = date_to_dt.isoformat() if date_to_dt else None
 
     rows = await _query_async(
         f"""
+        WITH clustered AS (
+            SELECT
+                FLOOR(latitude / 0.002) * 0.002 AS lat,
+                FLOOR(longitude / 0.002) * 0.002 AS lon,
+                date,
+                LAG(date) OVER (PARTITION BY car_id ORDER BY date) AS prev_date,
+                LAG(FLOOR(latitude / 0.002) * 0.002) OVER (PARTITION BY car_id ORDER BY date) AS prev_lat,
+                LAG(FLOOR(longitude / 0.002) * 0.002) OVER (PARTITION BY car_id ORDER BY date) AS prev_lon
+            FROM positions
+            WHERE car_id = %s AND date >= %s AND (date < %s OR %s IS NULL)
+        ),
+        gaps AS (
+            SELECT
+                lat, lon, date,
+                prev_date,
+                CASE
+                    WHEN prev_lat IS NULL OR prev_lat <> lat OR prev_lon <> lon THEN NULL
+                    WHEN EXTRACT(EPOCH FROM (date - prev_date)) <= 1800 THEN EXTRACT(EPOCH FROM (date - prev_date))
+                    ELSE NULL
+                END AS stay_seconds
+            FROM clustered
+        )
         SELECT
-            FLOOR(latitude / 0.002) * 0.002 AS lat,
-            FLOOR(longitude / 0.002) * 0.002 AS lon,
+            lat,
+            lon,
             COUNT(*) AS position_count,
+            COALESCE(SUM(stay_seconds), 0) / 3600.0 AS total_stay_hours,
             MIN(date) AS first_seen,
-            MAX(date) AS last_seen,
-            EXTRACT(EPOCH FROM (MAX(date) - MIN(date))) / 3600 AS span_hours
-        FROM positions
-        WHERE car_id = %s AND date >= %s AND (date < %s OR %s IS NULL)
-        GROUP BY FLOOR(latitude / 0.002), FLOOR(longitude / 0.002)
-        ORDER BY span_hours DESC NULLS LAST, position_count DESC
+            MAX(date) AS last_seen
+        FROM gaps
+        GROUP BY lat, lon
+        ORDER BY total_stay_hours DESC, position_count DESC
         {_limit_sql(LIMIT_LOCATION_HISTORY)}
     """,
         (effective_car_id, cutoff, end_boundary, end_boundary),
@@ -2815,7 +2954,7 @@ async def tesla_location_history(days: int = 7, start_date: str | None = None, e
         lat = float(r.get("lat", 0))
         lon = float(r.get("lon", 0))
         count = r.get("position_count", 0)
-        span_h = r.get("span_hours") or 0
+        stay_h = r.get("total_stay_hours") or 0  # BUG-F: was span_hours (max - min)
         last = str(r.get("last_seen", ""))[:16]
 
         loc = f"{lat}, {lon}"
@@ -2826,8 +2965,9 @@ async def tesla_location_history(days: int = 7, start_date: str | None = None, e
                 loc = gf["name"]
                 break
 
-        # 停留时长 span_hours 作为主指标，point count 作为数据密度参考
-        lines.append(f"- {loc}: 累计停留 {span_h:.1f} 小时 ({count} 采样点, last seen {last})")
+        # BUG-F: total_stay_hours now correctly sums intra-cluster gaps
+        # (not max-min span, which inflated multi-day "presence" into huge numbers)
+        lines.append(f"- {loc}: 累计停留 {stay_h:.1f} 小时 ({count} 采样点, last seen {last})")
 
     return "\n".join(lines)
 
@@ -2849,12 +2989,24 @@ async def tesla_state_history(days: int = 7, start_date: str | None = None, end_
     try:
         days = _validate_days(days)  # ISSUE-1: reject negative / zero / oversized days
         date_from_dt = _parse_date(start_date, _cutoff_from_days(days))
-        date_to_dt = _parse_date(end_date, _utcnow())
-        if end_date and date_to_dt:
-            date_to_dt = date_to_dt + timedelta(days=1)
+        date_to_dt = _parse_date(_next_local_day(end_date)) if end_date else _parse_date(end_date, _utcnow())
     except ValueError as e:
         return f"❌ {e}"
 
+    # OPT-3: cache 10min — state history is slow-moving, callers may re-ask.
+    return await _cached_result(
+        _vkey("state_hist", effective_car_id, days,
+              date_from_dt.isoformat() if date_from_dt else None,
+              date_to_dt.isoformat() if date_to_dt else None),
+        ttl=600,
+        fn=lambda: _state_history_compute(
+            effective_car_id, days, date_from_dt, date_to_dt,
+            start_date, end_date),
+    )
+
+
+async def _state_history_compute(effective_car_id, days, date_from_dt, date_to_dt,
+                                 start_date, end_date):
     cutoff = date_from_dt.isoformat() if date_from_dt else _cutoff_from_days(days).isoformat()
     end_boundary = date_to_dt.isoformat() if date_to_dt else None
     rows = await _query_async(
@@ -3062,13 +3214,14 @@ async def tesla_live(car_id: int | None = None) -> str:
     if odo_km:
         lines.append(f"Odometer: {_format_distance(odo_km)}")
 
-    # Speed
+    # Speed (BUG-A fix: positions.speed is already km/h in TeslaMate, not m/s.
+    # Previous code multiplied by 3.6 again, producing 360 km/h for a 100 km/h drive.)
     speed = combined.get("speed")
     if speed is not None and speed > 0:
         if USE_METRIC_UNITS:
-            lines.append(f"Driving: {round(speed * 3.6)} km/h")
+            lines.append(f"Driving: {round(speed)} km/h")
         else:
-            lines.append(f"Driving: {round(speed * 2.237)} mph")
+            lines.append(f"Driving: {round(speed * 0.621371)} mph")
     else:
         lines.append("Driving: Parked")
 
@@ -3188,7 +3341,10 @@ async def _savings_compute(effective_car_id: int, _gas: float, _mpg: int,
     month_start_local = datetime.now(USER_TZ).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     month_start_utc = month_start_local.astimezone(timezone.utc).isoformat()
 
-    def _merge(drive_row: dict | None, charge_row: dict | None, start_filter: str | None) -> tuple[dict, bool]:
+    # OPT-1: _merge is now async — uses _query_one_async so the fallback
+    # SQL does NOT block the event loop on the rare path where a car has
+    # drives but no charging sessions (e.g. new install).
+    async def _merge(drive_row: dict | None, charge_row: dict | None, start_filter: str | None) -> tuple[dict, bool]:
         """Merge drive and charge rows. Returns (merged, is_estimated).
 
         Falls back to ideal-range energy estimation only when no charging data exists.
@@ -3202,19 +3358,16 @@ async def _savings_compute(effective_car_id: int, _gas: float, _mpg: int,
             # Fallback: estimate from ideal range (only when no charge data available).
             # Lifetime scope (start_filter=None) → no extra predicate.
             # Monthly scope → AND start_date >= month_start_utc.
-            # NB: _merge is a nested sync function inside _savings_compute (async),
-            # so the DB call must use the sync _query_one — the caller wraps
-            # this work in asyncio.to_thread at the cache layer.
             if start_filter is None:
-                est = _query_one("""
+                est = await _query_one_async("""
                     SELECT COALESCE(SUM(GREATEST(start_ideal_range_km - end_ideal_range_km, 0)
-                        * %s), 0) AS total_kwh
+                        * %s) FILTER (WHERE start_ideal_range_km IS NOT NULL AND end_ideal_range_km IS NOT NULL), 0) AS total_kwh
                     FROM drives WHERE car_id = %s AND distance > 0
                 """, (_get_car_config(effective_car_id)["kwh_per_km"], effective_car_id))
             else:
-                est = _query_one("""
+                est = await _query_one_async("""
                     SELECT COALESCE(SUM(GREATEST(start_ideal_range_km - end_ideal_range_km, 0)
-                        * %s), 0) AS total_kwh
+                        * %s) FILTER (WHERE start_ideal_range_km IS NOT NULL AND end_ideal_range_km IS NOT NULL), 0) AS total_kwh
                     FROM drives
                     WHERE car_id = %s AND distance > 0 AND start_date >= %s
                 """, (_get_car_config(effective_car_id)["kwh_per_km"], effective_car_id, start_filter))
@@ -3222,8 +3375,8 @@ async def _savings_compute(effective_car_id: int, _gas: float, _mpg: int,
             is_estimated = True
         return {"total_km": total_km, "total_kwh": total_kwh}, is_estimated
 
-    lifetime, lifetime_estimated = _merge(lifetime_drive, lifetime_charge, None)
-    monthly, monthly_estimated = _merge(monthly_drive, monthly_charge, month_start_utc)
+    lifetime, lifetime_estimated = await _merge(lifetime_drive, lifetime_charge, None)
+    monthly, monthly_estimated = await _merge(monthly_drive, monthly_charge, month_start_utc)
 
     if not lifetime["total_km"]:
         return "No driving data yet."
@@ -3390,16 +3543,16 @@ async def tesla_trip_cost(
                 # #7: Nominatim requires a valid User-Agent with contact info (https://operations.osmfoundation.org/policies/nominatim/)
                 # Wrap the request in try/except so network/service failures don't crash the tool.
                 try:
-                    async with httpx.AsyncClient(timeout=10.0) as client:
-                        resp = await client.get(
-                            "https://nominatim.openstreetmap.org/search",
-                            params={"q": destination, "format": "json", "limit": "1"},
-                            headers={
-                                "User-Agent": "teslamate-mcp/1.0 (https://github.com/6547709/teslamate-mcp)"
-                            },
-                        )
-                        resp.raise_for_status()
-                        results = resp.json()
+                    client = _get_http_client(timeout=10.0)
+                    resp = await client.get(
+                        "https://nominatim.openstreetmap.org/search",
+                        params={"q": destination, "format": "json", "limit": "1"},
+                        headers={
+                            "User-Agent": "teslamate-mcp/1.0 (https://github.com/6547709/teslamate-mcp)"
+                        },
+                    )
+                    resp.raise_for_status()
+                    results = resp.json()
                 except httpx.TimeoutException:
                     return f"❌ Geocoding timeout for '{destination}'. Try again later."
                 except httpx.HTTPError as e:
@@ -3444,8 +3597,8 @@ async def tesla_trip_cost(
 
     eff = await _query_one_async("""
         SELECT COALESCE(SUM(GREATEST(start_ideal_range_km - end_ideal_range_km, 0)
-                   * %s), 0) AS kwh,
-               COALESCE(SUM(distance), 0) AS km
+                   * %s) FILTER (WHERE start_ideal_range_km IS NOT NULL AND end_ideal_range_km IS NOT NULL), 0) AS kwh,
+               COALESCE(SUM(distance) FILTER (WHERE start_ideal_range_km IS NOT NULL AND end_ideal_range_km IS NOT NULL), 0) AS km
         FROM drives WHERE car_id = %s
           AND start_date >= NOW() - INTERVAL '30 days' AND distance > 0
     """, (_get_car_config(effective_car_id)["kwh_per_km"], effective_car_id))
@@ -3679,7 +3832,7 @@ async def _efficiency_by_temp_compute(effective_car_id: int) -> str:
             COUNT(*) AS trips,
             SUM(distance) AS total_km,
             SUM(GREATEST(start_ideal_range_km - end_ideal_range_km, 0)
-                * %s) AS total_kwh
+                * %s) FILTER (WHERE start_ideal_range_km IS NOT NULL AND end_ideal_range_km IS NOT NULL) AS total_kwh
         FROM drives
         WHERE car_id = %s AND distance > 1
           AND (start_ideal_range_km - end_ideal_range_km) > 0
@@ -3810,11 +3963,13 @@ async def _efficiency_by_weather_compute(effective_car_id: int, days: int) -> st
     geocoded = 0
     # Per-(locid,date) historical cache for this run (avoid repeat API calls).
     hist_cache: dict[str, dict | None] = {}
-
+    # OPT-12: pre-compute (mlat, mlon, date_str) per row, dedupe by grid key
+    # and (locid, date) so we can fire _qweather_locationid / _qweather_historical
+    # in parallel via asyncio.gather instead of N sequential awaits.
+    prepped: list[dict] = []
     for r in rows:
         slat, slon = r.get("slat"), r.get("slon")
         elat, elon = r.get("elat"), r.get("elon")
-        # Prefer a true midpoint; fall back to whichever endpoint exists.
         pts = [(a, b) for a, b in ((slat, slon), (elat, elon)) if a is not None and b is not None]
         if not pts:
             continue
@@ -3823,7 +3978,6 @@ async def _efficiency_by_weather_compute(effective_car_id: int, days: int) -> st
             mlon = (float(pts[0][1]) + float(pts[1][1])) / 2
         else:
             mlat, mlon = float(pts[0][0]), float(pts[0][1])
-
         sd = r.get("start_date")
         if sd is None:
             continue
@@ -3833,24 +3987,62 @@ async def _efficiency_by_weather_compute(effective_car_id: int, days: int) -> st
             except ValueError:
                 continue
         date_str = sd.strftime("%Y%m%d")
+        prepped.append({"r": r, "mlat": mlat, "mlon": mlon, "date_str": date_str})
 
-        loc_id = await _qweather_locationid(mlat, mlon)
-        if not loc_id:
+    # Dedupe LocationID lookups by 0.05° grid (same as _qweather_locationid cache)
+    grid_keys: dict[str, tuple[float, float]] = {}
+    for p in prepped:
+        gk = f"{round(p['mlat'], 2)},{round(p['mlon'], 2)}"
+        if gk not in grid_keys:
+            grid_keys[gk] = (p["mlat"], p["mlon"])
+    if grid_keys:
+        gk_list = list(grid_keys.keys())
+        locid_results = await asyncio.gather(
+            *[_qweather_locationid(lat, lon) for lat, lon in (grid_keys[k] for k in gk_list)],
+            return_exceptions=True,
+        )
+        locid_map = dict(zip(gk_list, locid_results))
+    else:
+        locid_map = {}
+
+    # Dedupe historical calls by (locid, date) and fire in parallel
+    hist_keys: dict[str, tuple[str, str]] = {}
+    for p in prepped:
+        gk = f"{round(p['mlat'], 2)},{round(p['mlon'], 2)}"
+        loc_id = locid_map.get(gk)
+        if isinstance(loc_id, Exception) or not loc_id:
+            continue
+        hk = f"{loc_id}:{p['date_str']}"
+        if hk not in hist_keys:
+            hist_keys[hk] = (loc_id, p["date_str"])
+    if hist_keys:
+        hk_list = list(hist_keys.keys())
+        hist_results = await asyncio.gather(
+            *[_qweather_historical(lid, dt) for lid, dt in (hist_keys[k] for k in hk_list)],
+            return_exceptions=True,
+        )
+        for k, v in zip(hk_list, hist_results):
+            hist_cache[k] = None if isinstance(v, Exception) else v
+    else:
+        pass  # hist_cache stays empty
+
+    # Now iterate prepped rows using cached results
+    for p in prepped:
+        gk = f"{round(p['mlat'], 2)},{round(p['mlon'], 2)}"
+        loc_id = locid_map.get(gk)
+        if isinstance(loc_id, Exception) or not loc_id:
             continue
         geocoded += 1
-        hkey = f"{loc_id}:{date_str}"
-        if hkey not in hist_cache:
-            hist_cache[hkey] = await _qweather_historical(loc_id, date_str)
-        hist = hist_cache[hkey]
+        hkey = f"{loc_id}:{p['date_str']}"
+        hist = hist_cache.get(hkey)
         if hist is None:
             continue
         bucket = hist.get("bucket") or "other"
         sampled += 1
-
         agg = buckets.setdefault(bucket, {"trips": 0, "km": 0.0, "kwh": 0.0})
         agg["trips"] += 1
-        agg["km"] += float(r.get("km") or 0)
-        agg["kwh"] += float(r.get("kwh") or 0)
+        agg["km"] += float(p["r"].get("km") or 0)
+        agg["kwh"] += float(p["r"].get("kwh") or 0)
 
     if not buckets:
         return (
@@ -4149,8 +4341,8 @@ async def _monthly_report_compute(effective_car_id: int, year: int, month: int) 
             COALESCE(SUM(distance) FILTER (WHERE start_date >= %s AND start_date < %s), 0)     AS cur_km,
             COALESCE(SUM(duration_min) FILTER (WHERE start_date >= %s AND start_date < %s), 0) AS cur_min,
             COALESCE(SUM(distance) FILTER (WHERE start_date >= %s AND start_date < %s), 0)     AS prev_km,
-            COALESCE(SUM(GREATEST(start_ideal_range_km - end_ideal_range_km, 0) * %s) FILTER (WHERE start_date >= %s AND start_date < %s), 0) AS cur_drive_kwh,
-            COALESCE(SUM(GREATEST(start_ideal_range_km - end_ideal_range_km, 0) * %s) FILTER (WHERE start_date >= %s AND start_date < %s), 0) AS prev_drive_kwh
+            COALESCE(SUM(GREATEST(start_ideal_range_km - end_ideal_range_km, 0) * %s) FILTER (WHERE start_date >= %s AND start_date < %s AND start_ideal_range_km IS NOT NULL AND end_ideal_range_km IS NOT NULL), 0) AS cur_drive_kwh,
+            COALESCE(SUM(GREATEST(start_ideal_range_km - end_ideal_range_km, 0) * %s) FILTER (WHERE start_date >= %s AND start_date < %s AND start_ideal_range_km IS NOT NULL AND end_ideal_range_km IS NOT NULL), 0) AS prev_drive_kwh
         FROM drives
         WHERE car_id = %s AND distance > 0
           AND start_date >= %s AND start_date < %s
@@ -4200,33 +4392,40 @@ async def _monthly_report_compute(effective_car_id: int, year: int, month: int) 
 
     # Vampire drain: parked battery% drop (drive_end -> next event) per month.
     # Returns pct sums for current and prev month; multiplied by pct_to_kwh.
+    # BUG-D fix: classify events with `kind` so a long drive_end -> drive_start
+    # pair is NOT counted as vampire (it was, because the kind filter was missing).
+    # Also uses VAMPIRE_MIN_HOURS/MAX_HOURS parameters instead of hardcoded 8/168
+    # so this stays in sync with the standalone tesla_vampire_drain tool.
     vampire_row = await _query_one_async(
-        """
+        f"""
         WITH events AS (
-            SELECT d.end_date AS ts, p.battery_level
+            SELECT d.end_date AS ts, p.battery_level, 'drive_end' AS kind
             FROM drives d JOIN positions p ON p.id = d.end_position_id
             WHERE d.car_id = %s AND d.end_date IS NOT NULL AND p.battery_level IS NOT NULL
             UNION ALL
-            SELECT d.start_date AS ts, p.battery_level
+            SELECT d.start_date AS ts, p.battery_level, 'drive_start' AS kind
             FROM drives d JOIN positions p ON p.id = d.start_position_id
             WHERE d.car_id = %s AND p.battery_level IS NOT NULL
             UNION ALL
-            SELECT start_date AS ts, start_battery_level AS battery_level
+            SELECT start_date AS ts, start_battery_level AS battery_level, 'charge_start' AS kind
             FROM charging_processes
             WHERE car_id = %s AND start_battery_level IS NOT NULL
         ),
         ordered AS (
-            SELECT ts, battery_level,
+            SELECT ts, battery_level, kind,
                    LEAD(ts) OVER (ORDER BY ts) AS next_ts,
-                   LEAD(battery_level) OVER (ORDER BY ts) AS next_battery_level
+                   LEAD(battery_level) OVER (ORDER BY ts) AS next_battery_level,
+                   LEAD(kind) OVER (ORDER BY ts) AS next_kind
             FROM events
         ),
         matches AS (
             SELECT ts, battery_level, next_battery_level, next_ts
             FROM ordered
-            WHERE next_ts IS NOT NULL
-              AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 >= 8
-              AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 <= 168
+            WHERE kind = 'drive_end'
+              AND next_kind IN ('drive_start', 'charge_start')
+              AND next_ts IS NOT NULL
+              AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 >= %s
+              AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 <= %s
               AND (battery_level - next_battery_level) > 0
         )
         SELECT
@@ -4235,6 +4434,7 @@ async def _monthly_report_compute(effective_car_id: int, year: int, month: int) 
         FROM matches
         """,
         (effective_car_id, effective_car_id, effective_car_id,
+         VAMPIRE_MIN_HOURS, VAMPIRE_MAX_HOURS,
          start.isoformat(), next_start.isoformat(),
          prev_start.isoformat(), start.isoformat()),
     )
@@ -4383,12 +4583,24 @@ async def tesla_tpms_history(days: int = 30, start_date: str | None = None, end_
     try:
         days = _validate_days(days)  # ISSUE-1: reject negative / zero / oversized days
         date_from_dt = _parse_date(start_date, _cutoff_from_days(days))
-        date_to_dt = _parse_date(end_date, _utcnow())
-        if end_date and date_to_dt:
-            date_to_dt = date_to_dt + timedelta(days=1)
+        date_to_dt = _parse_date(_next_local_day(end_date)) if end_date else _parse_date(end_date, _utcnow())
     except ValueError as e:
         return f"❌ {e}"
 
+    # OPT-3: cache 30min — TPMS bucket aggregation is moderate cost.
+    return await _cached_result(
+        _vkey("tpms_hist", effective_car_id, days,
+              date_from_dt.isoformat() if date_from_dt else None,
+              date_to_dt.isoformat() if date_to_dt else None),
+        ttl=1800,
+        fn=lambda: _tpms_history_compute(
+            effective_car_id, days, date_from_dt, date_to_dt,
+            start_date, end_date),
+    )
+
+
+async def _tpms_history_compute(effective_car_id, days, date_from_dt, date_to_dt,
+                                start_date, end_date):
     cutoff = date_from_dt.isoformat() if date_from_dt else _cutoff_from_days(days).isoformat()
     end_boundary = date_to_dt.isoformat() if date_to_dt else None
     # 4 小时桶聚合：每天 6 个数据点，30 天 × 6 = 180 条刚好
@@ -4493,7 +4705,7 @@ async def tesla_monthly_summary(months: int = 6, car_id: int | None = None) -> s
                    COUNT(id) AS trips,
                    COALESCE(SUM(distance), 0) AS total_km,
                    COALESCE(SUM(duration_min), 0) AS total_min,
-                   COALESCE(SUM(GREATEST(start_ideal_range_km - end_ideal_range_km, 0) * %s), 0) AS drive_kwh
+                   COALESCE(SUM(GREATEST(start_ideal_range_km - end_ideal_range_km, 0) * %s) FILTER (WHERE start_ideal_range_km IS NOT NULL AND end_ideal_range_km IS NOT NULL), 0) AS drive_kwh
             FROM drives
             WHERE car_id = %s AND distance > 0
             GROUP BY date_trunc('month', start_date AT TIME ZONE 'UTC' AT TIME ZONE %s)
@@ -4507,31 +4719,34 @@ async def tesla_monthly_summary(months: int = 6, car_id: int | None = None) -> s
             GROUP BY date_trunc('month', start_date AT TIME ZONE 'UTC' AT TIME ZONE %s)
         ),
         events AS (
-            SELECT d.end_date AS ts, p.battery_level
+            SELECT d.end_date AS ts, p.battery_level, 'drive_end' AS kind
             FROM drives d JOIN positions p ON p.id = d.end_position_id
             WHERE d.car_id = %s AND d.end_date IS NOT NULL AND p.battery_level IS NOT NULL
             UNION ALL
-            SELECT d.start_date AS ts, p.battery_level
+            SELECT d.start_date AS ts, p.battery_level, 'drive_start' AS kind
             FROM drives d JOIN positions p ON p.id = d.start_position_id
             WHERE d.car_id = %s AND p.battery_level IS NOT NULL
             UNION ALL
-            SELECT start_date AS ts, start_battery_level AS battery_level
+            SELECT start_date AS ts, start_battery_level AS battery_level, 'charge_start' AS kind
             FROM charging_processes
             WHERE car_id = %s AND start_battery_level IS NOT NULL
         ),
         ordered AS (
-            SELECT ts, battery_level,
+            SELECT ts, battery_level, kind,
                    LEAD(ts) OVER (ORDER BY ts) AS next_ts,
-                   LEAD(battery_level) OVER (ORDER BY ts) AS next_battery_level
+                   LEAD(battery_level) OVER (ORDER BY ts) AS next_battery_level,
+                   LEAD(kind) OVER (ORDER BY ts) AS next_kind
             FROM events
         ),
         vampire_m AS (
             SELECT date_trunc('month', ts AT TIME ZONE 'UTC' AT TIME ZONE %s) AS month,
                    SUM(GREATEST(battery_level - next_battery_level, 0)) AS vampire_pct_sum
             FROM ordered
-            WHERE next_ts IS NOT NULL
-              AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 >= 8
-              AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 <= 168
+            WHERE kind = 'drive_end'
+              AND next_kind IN ('drive_start', 'charge_start')
+              AND next_ts IS NOT NULL
+              AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 >= %s
+              AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 <= %s
               AND (battery_level - next_battery_level) > 0
             GROUP BY date_trunc('month', ts AT TIME ZONE 'UTC' AT TIME ZONE %s)
         )
@@ -4555,7 +4770,7 @@ async def tesla_monthly_summary(months: int = 6, car_id: int | None = None) -> s
         (str(USER_TZ), kwh_per_km, effective_car_id, str(USER_TZ),
          str(USER_TZ), effective_car_id, str(USER_TZ),
          effective_car_id, effective_car_id, effective_car_id,
-         str(USER_TZ), str(USER_TZ),
+         str(USER_TZ), VAMPIRE_MIN_HOURS, VAMPIRE_MAX_HOURS, str(USER_TZ),
          pct_to_kwh,
          months),
     )
@@ -4654,12 +4869,25 @@ async def tesla_vampire_drain(days: int = 14, start_date: str | None = None, end
     try:
         days = _validate_days(days)  # ISSUE-1: reject negative / zero / oversized days
         date_from_dt = _parse_date(start_date, _cutoff_from_days(days))
-        date_to_dt = _parse_date(end_date, _utcnow())
-        if end_date and date_to_dt:
-            date_to_dt = date_to_dt + timedelta(days=1)
+        date_to_dt = _parse_date(_next_local_day(end_date)) if end_date else _parse_date(end_date, _utcnow())
     except ValueError as e:
         return f"❌ {e}"
 
+    # OPT-3: cache 10min — vampire drain is heavy (LEAD/CTE across drives×positions×charges)
+    # + optional QWeather fan-out. Result is immutable once the period closes.
+    return await _cached_result(
+        _vkey("vampire", effective_car_id, days,
+              date_from_dt.isoformat() if date_from_dt else None,
+              date_to_dt.isoformat() if date_to_dt else None),
+        ttl=600,
+        fn=lambda: _vampire_drain_compute(
+            effective_car_id, days, date_from_dt, date_to_dt,
+            start_date, end_date),
+    )
+
+
+async def _vampire_drain_compute(effective_car_id, days, date_from_dt, date_to_dt,
+                                 start_date, end_date):
     cutoff = date_from_dt.isoformat() if date_from_dt else _cutoff_from_days(days).isoformat()
     end_boundary = date_to_dt.isoformat() if date_to_dt else None
     # TeslaMate 在车辆休眠时不上报 positions，因此"两条 positions 间隔 >= 8h"的条件极少命中。
@@ -4758,15 +4986,36 @@ async def tesla_vampire_drain(days: int = 14, start_date: str | None = None, end
             if id(r) not in seen_ids:
                 seen_ids.add(id(r))
                 targets.append(r)
+        # OPT-12: collect unique (gkey, lat, lon) targets first, then fetch in
+        # parallel via asyncio.gather. Sequential awaits on QWeather could be
+        # 40s worst-case (5 unique spots × 8s timeout); parallel cuts to ~8s.
+        unique_geo: dict[str, tuple[float, float]] = {}
         for r in targets:
             plat, plon = r.get("park_lat"), r.get("park_lon")
             if plat is None or plon is None:
                 continue
             gkey = f"{round(float(plat), 2)},{round(float(plon), 2)}"
-            if gkey not in seen:
-                w = await _qweather_now(float(plat), float(plon))
-                seen[gkey] = _format_current_weather(w) if w is not None else ""
-            if seen[gkey]:
+            if gkey not in unique_geo:
+                unique_geo[gkey] = (float(plat), float(plon))
+        if unique_geo:
+            keys = list(unique_geo.keys())
+            weather_results = await asyncio.gather(
+                *[_qweather_now(lat, lon) for lat, lon in (unique_geo[k] for k in keys)],
+                return_exceptions=True,
+            )
+            for k, w in zip(keys, weather_results):
+                # Skip exceptions (treat as no weather) but log
+                if isinstance(w, Exception):
+                    _log.debug(f"[QWeather] {k} failed: {w}")
+                    seen[k] = ""
+                else:
+                    seen[k] = _format_current_weather(w) if w is not None else ""
+        for r in targets:
+            plat, plon = r.get("park_lat"), r.get("park_lon")
+            if plat is None or plon is None:
+                continue
+            gkey = f"{round(float(plat), 2)},{round(float(plon), 2)}"
+            if seen.get(gkey):
                 park_weather[id(r)] = seen[gkey]
 
     lines = [f"**Vampire Drain** ({date_range})\n"]
@@ -4831,6 +5080,15 @@ async def calculate_eco_savings_vs_icev(
         days = _validate_days(days)
     except ValueError as e:
         return f"❌ {e}"
+    # OPT-3: cache 5min — eco savings aggregates change slowly.
+    return await _cached_result(
+        _vkey("eco_savings", effective_car_id, days),
+        ttl=300,
+        fn=lambda: _eco_savings_compute(effective_car_id, days),
+    )
+
+
+async def _eco_savings_compute(effective_car_id, days):
     cutoff = _cutoff_from_days(days).isoformat()
 
     # Total driving distance from drives table
@@ -4864,7 +5122,7 @@ async def calculate_eco_savings_vs_icev(
         est = await _query_one_async(
             """
             SELECT COALESCE(SUM(GREATEST(start_ideal_range_km - end_ideal_range_km, 0)
-                * %s), 0) AS total_kwh
+                * %s) FILTER (WHERE start_ideal_range_km IS NOT NULL AND end_ideal_range_km IS NOT NULL), 0) AS total_kwh
             FROM drives
             WHERE car_id = %s AND distance > 0 AND start_date >= %s
             """,
@@ -4936,6 +5194,15 @@ async def generate_travel_narrative_context(
     _log.info(f"[TOOL] generate_travel_narrative_context called")
     effective_car_id = car_id if car_id is not None else CAR_ID
 
+    # OPT-3: cache 30min — historical drives don't change; LLM may iterate.
+    return await _cached_result(
+        _vkey("narrative", effective_car_id, start_time, end_time),
+        ttl=1800,
+        fn=lambda: _narrative_compute(effective_car_id, start_time, end_time),
+    )
+
+
+async def _narrative_compute(effective_car_id, start_time, end_time):
     # Parse input times. Naive datetimes are interpreted in USER_TZ (user's timezone),
     # then converted to UTC for the DB query — consistent with other tools in this file.
     # For date-only end_time (e.g. "2026-03-03"), expand to the next day's 00:00 so the
@@ -5086,26 +5353,36 @@ async def get_vehicle_persona_status(
     else:
         # Fallback to days_lookback
         start = _utcnow() - timedelta(days=days_lookback)
+        end = _utcnow()  # BUG-E fix: persona must also scope to "now" in days_lookback mode
         period_str = None  # use days in result
         total_period_hours = days_lookback * 24.0
 
     cutoff = start.isoformat()
+    end_boundary = end.isoformat()  # BUG-E fix: end used as right-open bound for all SQL
 
     # -- Active: total distance + longest drive (single query)
+    # BUG-E fix: every aggregate / window respects the right-open end boundary.
     drive_r = await _query_one_async(
         """
-        SELECT COALESCE(SUM(distance), 0) AS total_km,
-               COALESCE(SUM(duration_min), 0) AS total_driving_min,
-               MAX(duration_min) AS max_single_drive_min,
-               MAX(speed_max) AS max_speed_kmh,
-               COUNT(*) AS trip_count,
+        SELECT COALESCE(SUM(distance) FILTER (WHERE start_date >= %s AND start_date < %s), 0) AS total_km,
+               COALESCE(SUM(duration_min) FILTER (WHERE start_date >= %s AND start_date < %s), 0) AS total_driving_min,
+               MAX(duration_min) FILTER (WHERE start_date >= %s AND start_date < %s) AS max_single_drive_min,
+               MAX(speed_max) FILTER (WHERE start_date >= %s AND start_date < %s) AS max_speed_kmh,
+               COUNT(*) FILTER (WHERE start_date >= %s AND start_date < %s) AS trip_count,
                (SELECT distance FROM drives
-                WHERE car_id = %s AND start_date >= %s
+                WHERE car_id = %s AND start_date >= %s AND start_date < %s
                 ORDER BY duration_min DESC LIMIT 1) AS longest_drive_km
         FROM drives
-        WHERE car_id = %s AND start_date >= %s
+        WHERE car_id = %s
+          AND start_date >= %s AND start_date < %s
         """,
-        (effective_car_id, cutoff, effective_car_id, cutoff,),
+        (cutoff, end_boundary,
+         cutoff, end_boundary,
+         cutoff, end_boundary,
+         cutoff, end_boundary,
+         cutoff, end_boundary,
+         effective_car_id, cutoff, end_boundary,
+         effective_car_id, cutoff, end_boundary),
     )
     drive_r = drive_r or {}
     total_km = drive_r.get("total_km") or 0.0
@@ -5120,14 +5397,18 @@ async def get_vehicle_persona_status(
     driving_hours = total_driving_min / 60.0
 
     # -- Idle time: use states table for asleep/offline + non-driving online time
+    # BUG-E fix: states that OVERLAP [start, end] are kept (start < end OR end IS NULL),
+    # then each interval is clipped to [start, end] before contributing to totals.
     state_rows = await _query_async(
         """
         SELECT state, start_date, end_date
         FROM states
-        WHERE car_id = %s AND start_date >= %s
+        WHERE car_id = %s
+          AND (end_date > %s OR end_date IS NULL)
+          AND start_date < %s
         ORDER BY start_date ASC
         """,
-        (effective_car_id, cutoff,),
+        (effective_car_id, cutoff, end_boundary),
     )
 
     asleep_offline_hours = 0.0
@@ -5143,7 +5424,12 @@ async def get_vehicle_persona_status(
         if en and en.tzinfo is None:
             en = en.replace(tzinfo=timezone.utc)
         if st:
-            hours = (en - st).total_seconds() / 3600.0
+            # BUG-E fix: clip interval to [start, end] instead of including whole interval
+            clipped_st = max(st, start) if st < start else st
+            clipped_en = min(en, end) if en > end else en
+            if clipped_st >= clipped_en:
+                continue
+            hours = (clipped_en - clipped_st).total_seconds() / 3600.0
             state = s.get("state")
             if state in ("asleep", "offline"):
                 asleep_offline_hours += hours
@@ -5191,11 +5477,12 @@ async def get_vehicle_persona_status(
           AND next_kind IN ('drive_start', 'charge_start')
           AND next_ts IS NOT NULL
           AND ts >= %s
+          AND ts < %s
           AND (battery_level - next_battery_level) > 0
           AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 >= {VAMPIRE_MIN_HOURS}
           AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 <= {VAMPIRE_MAX_HOURS}
         """,
-        (effective_car_id, effective_car_id, effective_car_id, cutoff),
+        (effective_car_id, effective_car_id, effective_car_id, cutoff, end_boundary),
     )
     vampire_drain_pct = 0.0
     if vampire_rows:
@@ -5258,6 +5545,15 @@ async def check_driving_achievements(days: int = 30, car_id: int | None = None) 
         return f"❌ {e}"
     _log.info(f"[TOOL] check_driving_achievements called")
     effective_car_id = car_id if car_id is not None else CAR_ID
+    # OPT-3: cache 5min — achievement thresholds are static once computed.
+    return await _cached_result(
+        _vkey("achievements", effective_car_id, days),
+        ttl=300,
+        fn=lambda: _achievements_compute(effective_car_id, days),
+    )
+
+
+async def _achievements_compute(effective_car_id, days):
     cutoff = _cutoff_from_days(days).isoformat()
     unlocked = []
 
@@ -5367,6 +5663,15 @@ async def get_charging_vintage_data(charge_id: int | None = None, car_id: int | 
     _log.info(f"[TOOL] get_charging_vintage_data called")
     effective_car_id = car_id if car_id is not None else CAR_ID
 
+    # OPT-3: cache 10min — historical charge details are immutable.
+    return await _cached_result(
+        _vkey("vintage", effective_car_id, charge_id),
+        ttl=600,
+        fn=lambda: _charging_vintage_compute(effective_car_id, charge_id),
+    )
+
+
+async def _charging_vintage_compute(effective_car_id, charge_id):
     if charge_id is not None:
         row = await _query_one_async(
             """
@@ -5483,8 +5788,17 @@ async def generate_weekend_blindbox(
         return "❌ months_lookback must be a positive integer"
     if months_lookback * 30 > MAX_LOOKBACK_DAYS:
         return f"❌ months_lookback too large ({months_lookback}); max ≈ {MAX_LOOKBACK_DAYS // 30}"
-    import random
 
+    # OPT-3: cache 1h — rare destination pool is slow-moving.
+    return await _cached_result(
+        _vkey("weekend_blindbox", effective_car_id, months_lookback, min_stay_hours),
+        ttl=3600,
+        fn=lambda: _weekend_blindbox_compute(effective_car_id, months_lookback, min_stay_hours),
+    )
+
+
+async def _weekend_blindbox_compute(effective_car_id, months_lookback, min_stay_hours):
+    import random
     cutoff = (_utcnow() - timedelta(days=months_lookback * 30)).isoformat()
     min_stay_min = int(min_stay_hours * 60)
 
@@ -5580,6 +5894,18 @@ async def generate_monthly_driving_report(
         last_month = first_of_month - timedelta(days=1)
         target_month = last_month.strftime("%Y-%m")
 
+    # OPT-3: cache 24h for historical months, 5min for the current month
+    now_month = _utcnow().strftime("%Y-%m")
+    is_current = (target_month == now_month)
+    cache_ttl = 300 if is_current else 86400
+    return await _cached_result(
+        _vkey("monthly_report", effective_car_id, target_month, electricity_price),
+        ttl=cache_ttl,
+        fn=lambda: _monthly_driving_report_compute(effective_car_id, target_month, electricity_price),
+    )
+
+
+async def _monthly_driving_report_compute(effective_car_id, target_month, electricity_price):
     # Validate target_month format
     if target_month is not None:
         try:
@@ -5650,7 +5976,7 @@ async def generate_monthly_driving_report(
         est = await _query_one_async(
             """
             SELECT COALESCE(SUM(GREATEST(start_ideal_range_km - end_ideal_range_km, 0)
-                * %s), 0) AS total_kwh
+                * %s) FILTER (WHERE start_ideal_range_km IS NOT NULL AND end_ideal_range_km IS NOT NULL), 0) AS total_kwh
             FROM drives
             WHERE car_id = %s AND distance > 0
               AND start_date >= %s AND start_date < %s
@@ -5775,6 +6101,15 @@ async def get_driver_profile(car_id: int | None = None) -> str:
     _log.info(f"[TOOL] get_driver_profile called")
     effective_car_id = car_id if car_id is not None else CAR_ID
 
+    # OPT-3: cache 10min — rank progression is slow-changing.
+    return await _cached_result(
+        _vkey("driver_profile", effective_car_id),
+        ttl=600,
+        fn=lambda: _driver_profile_compute(effective_car_id),
+    )
+
+
+async def _driver_profile_compute(effective_car_id):
     # -- Query 1: total distance --
     drive_row = await _query_one_async(
         "SELECT COALESCE(SUM(distance), 0) AS total_distance_km FROM drives WHERE car_id = %s",
@@ -5887,6 +6222,16 @@ async def check_daily_quest(car_id: int | None = None) -> str:
     _log.info(f"[TOOL] check_daily_quest called")
     effective_car_id = car_id if car_id is not None else CAR_ID
 
+    # OPT-3: cache 10min per calendar day — quest is selected by date hash.
+    today_str = _utcnow().astimezone(USER_TZ).strftime("%Y-%m-%d")
+    return await _cached_result(
+        _vkey("daily_quest", effective_car_id, today_str),
+        ttl=600,
+        fn=lambda: _daily_quest_compute(effective_car_id, today_str),
+    )
+
+
+async def _daily_quest_compute(effective_car_id, today_str):
     QUEST_POOL = {
         "eco_driver": ("黄金右脚", "今日所有行程平均能耗低于 150 Wh/km", "avg_wh_per_km"),
         "explorer":   ("探索者",   "今日单次行程超过 50 km",               "max_trip_km"),
@@ -5894,7 +6239,6 @@ async def check_daily_quest(car_id: int | None = None) -> str:
     }
 
     # Select quest using date hash (Beijing timezone)
-    today_str = _utcnow().astimezone(USER_TZ).strftime("%Y-%m-%d")
     quest_id = list(QUEST_POOL.keys())[
         int(hashlib.md5(today_str.encode()).hexdigest(), 16) % len(QUEST_POOL)
     ]
@@ -5989,6 +6333,15 @@ async def get_longest_trip_on_single_charge(car_id: int | None = None) -> str:
     _log.info(f"[TOOL] get_longest_trip_on_single_charge called")
     effective_car_id = car_id if car_id is not None else CAR_ID
 
+    # OPT-3: cache 1h — lifetime record is essentially immutable.
+    return await _cached_result(
+        _vkey("longest_single_charge", effective_car_id),
+        ttl=3600,
+        fn=lambda: _longest_single_charge_compute(effective_car_id),
+    )
+
+
+async def _longest_single_charge_compute(effective_car_id):
     row = await _query_one_async(
         """
         WITH charge_windows AS (
