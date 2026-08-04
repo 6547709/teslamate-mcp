@@ -167,7 +167,9 @@ def _detect_version() -> str:
         )
         if out.returncode == 0 and out.stdout.strip():
             return out.stdout.strip()
-    except Exception:
+    except (FileNotFoundError, subprocess.SubprocessError, OSError):
+        # git not installed, not in PATH, or subprocess errored (timeout, etc.)
+        # Fall through to "dev" — git metadata is best-effort, never required.
         pass
     return "dev"
 
@@ -368,6 +370,72 @@ VAMPIRE_WEATHER_MAX = int(os.environ.get("TESLA_VAMPIRE_WEATHER_MAX", "5"))
 # Configurable; 0/negative disables.
 CAMPING_REFERENCE_BATTERY_KWH = 75.0  # fixed; does NOT read from env or car cfg
 CAMPING_KWH_PER_HOUR = float(os.environ.get("TESLA_CAMPING_KWH_PER_HOUR", "0.8"))
+
+# R-M2 fix: shared SQL fragments for the vampire-drain event model. Centralizing
+# the events UNION, ordered LEAD(), and kind filter string means changes to the
+# event model (e.g., adding a new event source) only need to be made in one place
+# instead of 5. Each fragment uses %s placeholders for parameter binding; never
+# interpolate VAMPIRE_MIN_HOURS / VAMPIRE_MAX_HOURS via f-string (env-controlled).
+#
+# Bind order for _VAMPIRE_EVENTS_CTE: (car_id, car_id, car_id)
+_VAMPIRE_EVENTS_CTE = """
+SELECT d.end_date AS ts, p.battery_level, 'drive_end' AS kind
+FROM drives d
+JOIN positions p ON p.id = d.end_position_id
+WHERE d.car_id = %s AND d.end_date IS NOT NULL AND p.battery_level IS NOT NULL
+UNION ALL
+SELECT d.start_date AS ts, p.battery_level, 'drive_start' AS kind
+FROM drives d
+JOIN positions p ON p.id = d.start_position_id
+WHERE d.car_id = %s AND p.battery_level IS NOT NULL
+UNION ALL
+SELECT start_date AS ts, start_battery_level AS battery_level, 'charge_start' AS kind
+FROM charging_processes
+WHERE car_id = %s AND start_battery_level IS NOT NULL
+"""
+
+# Variant: same UNION but also returns park_lat/park_lon for QWeather lookups.
+# Used by tesla_vampire_drain. Bind order: same as above (car_id × 3).
+_VAMPIRE_EVENTS_CTE_WITH_COORDS = """
+SELECT d.end_date AS ts, p.battery_level,
+       p.latitude AS lat, p.longitude AS lon, 'drive_end' AS kind
+FROM drives d
+JOIN positions p ON p.id = d.end_position_id
+WHERE d.car_id = %s AND d.end_date IS NOT NULL AND p.battery_level IS NOT NULL
+UNION ALL
+SELECT d.start_date AS ts, p.battery_level,
+       p.latitude AS lat, p.longitude AS lon, 'drive_start' AS kind
+FROM drives d
+JOIN positions p ON p.id = d.start_position_id
+WHERE d.car_id = %s AND p.battery_level IS NOT NULL
+UNION ALL
+SELECT start_date AS ts, start_battery_level AS battery_level,
+       NULL::double precision AS lat, NULL::double precision AS lon, 'charge_start' AS kind
+FROM charging_processes
+WHERE car_id = %s AND start_battery_level IS NOT NULL
+"""
+
+# Ordered CTE: lead window over a preceding `events` CTE. No params.
+# Use: `, ordered AS (_VAMPIRE_ORDERED_CTE)`.
+_VAMPIRE_ORDERED_CTE = """
+SELECT ts, battery_level, kind,
+       LEAD(ts) OVER (ORDER BY ts) AS next_ts,
+       LEAD(battery_level) OVER (ORDER BY ts) AS next_battery_level,
+       LEAD(kind) OVER (ORDER BY ts) AS next_kind
+FROM events
+"""
+
+# Standard match filter: kind='drive_end' + next_kind IN (...) + thresholds as %s.
+# Bind order: (VAMPIRE_MIN_HOURS, VAMPIRE_MAX_HOURS).
+# Append to ordered CTE; filter for parked drain only.
+_VAMPIRE_MATCH_FILTER = """
+WHERE kind = 'drive_end'
+  AND next_kind IN ('drive_start', 'charge_start')
+  AND next_ts IS NOT NULL
+  AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 >= %s
+  AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 <= %s
+  AND (battery_level - next_battery_level) > 0
+"""
 
 # -- Trip classification thresholds & geocode tuning --------------------------
 # ISSUE-3: queries shorter than this are too ambiguous for fuzzy address match.
@@ -801,7 +869,11 @@ def _put_conn_safe(conn):
         _log.warning(f"[POOL] putconn failed ({e}); closing connection outright")
         try:
             conn.close()
-        except Exception:
+        except (OSError, psycopg2.Error):
+            # R-M5 fix: narrowed from bare `except Exception: pass`. We are already
+            # in the outer failure path (the connection is broken); if close()
+            # itself fails (e.g. socket already torn down), there is nothing left
+            # to do — the process will garbage-collect the FD.
             pass
 
 
@@ -1560,12 +1632,12 @@ async def tesla_version() -> str:
     try:
         from importlib.metadata import version as _pkg_ver
         fastmcp_ver = _pkg_ver("fastmcp")
-    except Exception:
+    except importlib.metadata.PackageNotFoundError:
         fastmcp_ver = "unknown"
     try:
         from importlib.metadata import version as _pkg_ver
         psycopg2_ver = _pkg_ver("psycopg2-binary")
-    except Exception:
+    except importlib.metadata.PackageNotFoundError:
         psycopg2_ver = "unknown"
 
     # Count tools registered on the MCP instance
@@ -1573,7 +1645,9 @@ async def tesla_version() -> str:
         tools = await mcp.list_tools()
         tool_count = len(tools)
     except Exception:
-        tool_count = 36  # fallback
+        # R-M3 fix: was 36, but the project ships 38 tools. The fallback is
+        # only used when mcp.list_tools() raises (e.g. test envs without fastmcp).
+        tool_count = 38  # fallback
 
     # DB health check (1-row query with tight timeout)
     db_status = "not configured"
@@ -1886,8 +1960,8 @@ async def tesla_charges(
     """
     _log.info(f"[TOOL] tesla_charges called")
     effective_car_id = car_id if car_id is not None else CAR_ID
-    if days <= 0 or days > 3650:
-        return "❌ days must be between 1 and 3650"
+    if days <= 0 or days > MAX_LOOKBACK_DAYS:
+        return f"❌ days must be between 1 and {MAX_LOOKBACK_DAYS}"
     # #12: 避免超大 limit 拖死数据库；-1 表示"所有"保留
     if limit != -1 and (limit <= 0 or limit > 1000):
         return "❌ limit must be between 1 and 1000 (use -1 for all)"
@@ -3246,8 +3320,10 @@ async def tesla_live(car_id: int | None = None) -> str:
             gf_name = _find_nearby_geofence(lat, lon)
             if gf_name:
                 lines.append(f"  Near: {gf_name}")
-        except Exception:
-            pass
+        except (psycopg2.Error, ValueError, KeyError, AttributeError):
+            # DB lookup failed OR schema changed (KeyError on renamed column).
+            # The geofence name is display-only; don't crash the live snapshot.
+            _log.debug(f"[TOOL] geofence lookup failed for tesla_live", exc_info=True)
     else:
         lines.append("Location: unavailable")
 
@@ -4111,6 +4187,11 @@ async def tesla_charging_by_location(days: int = 0, car_id: int | None = None) -
     """
     _log.info(f"[TOOL] tesla_charging_by_location called")
     effective_car_id = car_id if car_id is not None else CAR_ID
+    # R-M4 fix: reject negative days instead of silently falling back to
+    # all-time (which used to scan the whole charging_processes table on
+    # a typo like days=-30). days=0 stays as the documented "all time".
+    if days is None or days < 0:
+        return f"❌ days must be >= 0 (0 = all time), got {days!r}."
     # PERF: cache 30min — charging sessions don't appear that often.
     return await _cached_result(
         _vkey("cbl", effective_car_id, days),
@@ -4398,35 +4479,12 @@ async def _monthly_report_compute(effective_car_id: int, year: int, month: int) 
     # so this stays in sync with the standalone tesla_vampire_drain tool.
     vampire_row = await _query_one_async(
         f"""
-        WITH events AS (
-            SELECT d.end_date AS ts, p.battery_level, 'drive_end' AS kind
-            FROM drives d JOIN positions p ON p.id = d.end_position_id
-            WHERE d.car_id = %s AND d.end_date IS NOT NULL AND p.battery_level IS NOT NULL
-            UNION ALL
-            SELECT d.start_date AS ts, p.battery_level, 'drive_start' AS kind
-            FROM drives d JOIN positions p ON p.id = d.start_position_id
-            WHERE d.car_id = %s AND p.battery_level IS NOT NULL
-            UNION ALL
-            SELECT start_date AS ts, start_battery_level AS battery_level, 'charge_start' AS kind
-            FROM charging_processes
-            WHERE car_id = %s AND start_battery_level IS NOT NULL
-        ),
-        ordered AS (
-            SELECT ts, battery_level, kind,
-                   LEAD(ts) OVER (ORDER BY ts) AS next_ts,
-                   LEAD(battery_level) OVER (ORDER BY ts) AS next_battery_level,
-                   LEAD(kind) OVER (ORDER BY ts) AS next_kind
-            FROM events
-        ),
+        WITH events AS ({_VAMPIRE_EVENTS_CTE}),
+        ordered AS ({_VAMPIRE_ORDERED_CTE}),
         matches AS (
             SELECT ts, battery_level, next_battery_level, next_ts
             FROM ordered
-            WHERE kind = 'drive_end'
-              AND next_kind IN ('drive_start', 'charge_start')
-              AND next_ts IS NOT NULL
-              AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 >= %s
-              AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 <= %s
-              AND (battery_level - next_battery_level) > 0
+            {_VAMPIRE_MATCH_FILTER}
         )
         SELECT
             COALESCE(SUM(GREATEST(battery_level - next_battery_level, 0)) FILTER (WHERE ts >= %s AND ts < %s), 0) AS cur_vampire_pct,
@@ -4718,36 +4776,13 @@ async def tesla_monthly_summary(months: int = 6, car_id: int | None = None) -> s
             WHERE car_id = %s AND end_date IS NOT NULL
             GROUP BY date_trunc('month', start_date AT TIME ZONE 'UTC' AT TIME ZONE %s)
         ),
-        events AS (
-            SELECT d.end_date AS ts, p.battery_level, 'drive_end' AS kind
-            FROM drives d JOIN positions p ON p.id = d.end_position_id
-            WHERE d.car_id = %s AND d.end_date IS NOT NULL AND p.battery_level IS NOT NULL
-            UNION ALL
-            SELECT d.start_date AS ts, p.battery_level, 'drive_start' AS kind
-            FROM drives d JOIN positions p ON p.id = d.start_position_id
-            WHERE d.car_id = %s AND p.battery_level IS NOT NULL
-            UNION ALL
-            SELECT start_date AS ts, start_battery_level AS battery_level, 'charge_start' AS kind
-            FROM charging_processes
-            WHERE car_id = %s AND start_battery_level IS NOT NULL
-        ),
-        ordered AS (
-            SELECT ts, battery_level, kind,
-                   LEAD(ts) OVER (ORDER BY ts) AS next_ts,
-                   LEAD(battery_level) OVER (ORDER BY ts) AS next_battery_level,
-                   LEAD(kind) OVER (ORDER BY ts) AS next_kind
-            FROM events
-        ),
+        events AS ({_VAMPIRE_EVENTS_CTE}),
+        ordered AS ({_VAMPIRE_ORDERED_CTE}),
         vampire_m AS (
             SELECT date_trunc('month', ts AT TIME ZONE 'UTC' AT TIME ZONE %s) AS month,
                    SUM(GREATEST(battery_level - next_battery_level, 0)) AS vampire_pct_sum
             FROM ordered
-            WHERE kind = 'drive_end'
-              AND next_kind IN ('drive_start', 'charge_start')
-              AND next_ts IS NOT NULL
-              AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 >= %s
-              AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 <= %s
-              AND (battery_level - next_battery_level) > 0
+            {_VAMPIRE_MATCH_FILTER}
             GROUP BY date_trunc('month', ts AT TIME ZONE 'UTC' AT TIME ZONE %s)
         )
         SELECT d.month, d.trips, d.total_km, d.total_min,
@@ -4896,27 +4931,7 @@ async def _vampire_drain_compute(effective_car_id, days, date_from_dt, date_to_d
     # 注意：drives 表没有 battery_level 字段，需要 JOIN positions（通过 start/end_position_id）拿。
     rows = await _query_async(
         f"""
-        WITH events AS (
-            -- driving 结束：用 end_position_id 查 positions.battery_level + 停车点坐标
-            SELECT d.end_date AS ts, p.battery_level,
-                   p.latitude AS lat, p.longitude AS lon, 'drive_end' AS kind
-            FROM drives d
-            JOIN positions p ON p.id = d.end_position_id
-            WHERE d.car_id = %s AND d.end_date IS NOT NULL AND p.battery_level IS NOT NULL
-            UNION ALL
-            -- driving 开始：用 start_position_id 查 positions.battery_level
-            SELECT d.start_date AS ts, p.battery_level,
-                   p.latitude AS lat, p.longitude AS lon, 'drive_start' AS kind
-            FROM drives d
-            JOIN positions p ON p.id = d.start_position_id
-            WHERE d.car_id = %s AND p.battery_level IS NOT NULL
-            UNION ALL
-            -- charging 开始：直接用 start_battery_level（无坐标）
-            SELECT start_date AS ts, start_battery_level AS battery_level,
-                   NULL::double precision AS lat, NULL::double precision AS lon, 'charge_start' AS kind
-            FROM charging_processes
-            WHERE car_id = %s AND start_battery_level IS NOT NULL
-        ),
+        WITH events AS ({_VAMPIRE_EVENTS_CTE_WITH_COORDS}),
         ordered AS (
             SELECT ts, battery_level, lat, lon, kind,
                    LEAD(ts) OVER (ORDER BY ts) AS next_ts,
@@ -4933,18 +4948,20 @@ async def _vampire_drain_compute(effective_car_id, days, date_from_dt, date_to_d
                (battery_level - next_battery_level) AS drain,
                EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 AS hours_parked
         FROM ordered
-        WHERE kind = 'drive_end'                       -- 上次"停放起点"必须是驾驶结束
-          AND next_kind IN ('drive_start', 'charge_start')  -- 下次是驾驶或充电
+        WHERE kind = 'drive_end'
+          AND next_kind IN ('drive_start', 'charge_start')
           AND next_ts IS NOT NULL
           AND ts >= %s
           AND (ts < %s OR %s IS NULL)
+          AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 >= %s
+          AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 <= %s
           AND (battery_level - next_battery_level) > 0
-          AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 >= {VAMPIRE_MIN_HOURS}
-          AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 <= {VAMPIRE_MAX_HOURS}  -- 最多 7 天内
         ORDER BY drain DESC
         {_limit_sql(LIMIT_VAMPIRE_DRAIN)}
     """,
-        (effective_car_id, effective_car_id, effective_car_id, cutoff, end_boundary, end_boundary),
+        (effective_car_id, effective_car_id, effective_car_id,
+         cutoff, end_boundary, end_boundary,
+         VAMPIRE_MIN_HOURS, VAMPIRE_MAX_HOURS),
     )
 
     date_range = f"{start_date or 'last ' + str(days) + ' days'} to {end_date or 'today'}"
@@ -5330,8 +5347,8 @@ async def get_vehicle_persona_status(
         return "❌ year must be between 2000 and 2100"
     # REGRESSION-v1.2.4: guard None — `None <= 0` would TypeError before
     # the validation message, and downstream `days_lookback * 24.0` would too.
-    if days_lookback is not None and (days_lookback <= 0 or days_lookback > 3650):
-        return "❌ days_lookback must be between 1 and 3650"
+    if days_lookback is not None and (days_lookback <= 0 or days_lookback > MAX_LOOKBACK_DAYS):
+        return f"❌ days_lookback must be between 1 and {MAX_LOOKBACK_DAYS}"
 
     # Determine query period
     period_str = None
@@ -5448,28 +5465,8 @@ async def get_vehicle_persona_status(
     # BUG-4: use the shared VAMPIRE_MIN_HOURS/MAX_HOURS so this agrees with tesla_vampire_drain.
     vampire_rows = await _query_async(
         f"""
-        WITH events AS (
-            SELECT d.end_date AS ts, p.battery_level, 'drive_end' AS kind
-            FROM drives d
-            JOIN positions p ON p.id = d.end_position_id
-            WHERE d.car_id = %s AND d.end_date IS NOT NULL AND p.battery_level IS NOT NULL
-            UNION ALL
-            SELECT d.start_date AS ts, p.battery_level, 'drive_start' AS kind
-            FROM drives d
-            JOIN positions p ON p.id = d.start_position_id
-            WHERE d.car_id = %s AND p.battery_level IS NOT NULL
-            UNION ALL
-            SELECT start_date AS ts, start_battery_level AS battery_level, 'charge_start' AS kind
-            FROM charging_processes
-            WHERE car_id = %s AND start_battery_level IS NOT NULL
-        ),
-        ordered AS (
-            SELECT ts, battery_level, kind,
-                   LEAD(ts) OVER (ORDER BY ts) AS next_ts,
-                   LEAD(battery_level) OVER (ORDER BY ts) AS next_battery_level,
-                   LEAD(kind) OVER (ORDER BY ts) AS next_kind
-            FROM events
-        )
+        WITH events AS ({_VAMPIRE_EVENTS_CTE}),
+        ordered AS ({_VAMPIRE_ORDERED_CTE})
         SELECT (battery_level - next_battery_level) AS drain,
                EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 AS hours_gap
         FROM ordered
@@ -5479,10 +5476,11 @@ async def get_vehicle_persona_status(
           AND ts >= %s
           AND ts < %s
           AND (battery_level - next_battery_level) > 0
-          AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 >= {VAMPIRE_MIN_HOURS}
-          AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 <= {VAMPIRE_MAX_HOURS}
+          AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 >= %s
+          AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 <= %s
         """,
-        (effective_car_id, effective_car_id, effective_car_id, cutoff, end_boundary),
+        (effective_car_id, effective_car_id, effective_car_id, cutoff, end_boundary,
+         VAMPIRE_MIN_HOURS, VAMPIRE_MAX_HOURS),
     )
     vampire_drain_pct = 0.0
     if vampire_rows:
@@ -5995,28 +5993,8 @@ async def _monthly_driving_report_compute(effective_car_id, target_month, electr
     # (previously this used 3h while the tool used 8h, giving contradictory results).
     vampire_rows = await _query_async(
         f"""
-        WITH events AS (
-            SELECT d.end_date AS ts, p.battery_level, 'drive_end' AS kind
-            FROM drives d
-            JOIN positions p ON p.id = d.end_position_id
-            WHERE d.car_id = %s AND d.end_date IS NOT NULL AND p.battery_level IS NOT NULL
-            UNION ALL
-            SELECT d.start_date AS ts, p.battery_level, 'drive_start' AS kind
-            FROM drives d
-            JOIN positions p ON p.id = d.start_position_id
-            WHERE d.car_id = %s AND p.battery_level IS NOT NULL
-            UNION ALL
-            SELECT start_date AS ts, start_battery_level AS battery_level, 'charge_start' AS kind
-            FROM charging_processes
-            WHERE car_id = %s AND start_battery_level IS NOT NULL
-        ),
-        ordered AS (
-            SELECT ts, battery_level, kind,
-                   LEAD(ts) OVER (ORDER BY ts) AS next_ts,
-                   LEAD(battery_level) OVER (ORDER BY ts) AS next_battery_level,
-                   LEAD(kind) OVER (ORDER BY ts) AS next_kind
-            FROM events
-        )
+        WITH events AS ({_VAMPIRE_EVENTS_CTE}),
+        ordered AS ({_VAMPIRE_ORDERED_CTE})
         SELECT (battery_level - next_battery_level) AS drain,
                EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 AS hours_gap
         FROM ordered
@@ -6025,10 +6003,12 @@ async def _monthly_driving_report_compute(effective_car_id, target_month, electr
           AND next_ts IS NOT NULL
           AND ts >= %s AND ts < %s
           AND (battery_level - next_battery_level) > 0
-          AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 >= {VAMPIRE_MIN_HOURS}
-          AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 <= {VAMPIRE_MAX_HOURS}
+          AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 >= %s
+          AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 <= %s
         """,
-        (effective_car_id, effective_car_id, effective_car_id, start_iso, end_iso),
+        (effective_car_id, effective_car_id, effective_car_id,
+         start_iso, end_iso,
+         VAMPIRE_MIN_HOURS, VAMPIRE_MAX_HOURS),
     )
     vampire_penalty = 0
     if vampire_rows:

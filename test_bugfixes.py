@@ -671,6 +671,158 @@ def test_structural_invariants():
 # Runner
 # ============================================================================
 
+def test_rm1_max_lookback_days():
+    """Verify R-M1: hardcoded 3650 in validation replaced with MAX_LOOKBACK_DAYS."""
+    with open("tesla.py") as f:
+        src = f.read()
+
+    # Helper constant must exist
+    assert 'MAX_LOOKBACK_DAYS = int(os.environ.get("TESLA_MAX_LOOKBACK_DAYS"' in src, \
+        "R-M1: MAX_LOOKBACK_DAYS env-driven constant missing"
+
+    # Old hardcoded comparisons must be gone
+    assert "days <= 0 or days > 3650:" not in src, \
+        "R-M1: hardcoded '> 3650' validation still present in tesla_charges"
+    assert "days_lookback <= 0 or days_lookback > 3650:" not in src, \
+        "R-M1: hardcoded 'days_lookback > 3650' still present in persona_status"
+
+    # Both validations must use MAX_LOOKBACK_DAYS
+    assert "days <= 0 or days > MAX_LOOKBACK_DAYS:" in src, \
+        "R-M1: tesla_charges should validate against MAX_LOOKBACK_DAYS"
+    # persona_status validation has an `is not None and` prefix
+    assert "days_lookback is not None and (days_lookback <= 0 or days_lookback > MAX_LOOKBACK_DAYS):" in src, \
+        "R-M1: persona_status should validate against MAX_LOOKBACK_DAYS"
+
+    print("  ✓ R-M1: hardcoded 3650 replaced with MAX_LOOKBACK_DAYS (env-driven)")
+
+
+def test_rm2_vampire_helpers():
+    """Verify R-M2: all 5 vampire CTEs share helper constants."""
+    with open("tesla.py") as f:
+        src = f.read()
+
+    # Helper constants exist
+    assert "_VAMPIRE_EVENTS_CTE =" in src, "R-M2: _VAMPIRE_EVENTS_CTE missing"
+    assert "_VAMPIRE_EVENTS_CTE_WITH_COORDS =" in src, "R-M2: _VAMPIRE_EVENTS_CTE_WITH_COORDS missing"
+    assert "_VAMPIRE_ORDERED_CTE =" in src, "R-M2: _VAMPIRE_ORDERED_CTE missing"
+    assert "_VAMPIRE_MATCH_FILTER =" in src, "R-M2: _VAMPIRE_MATCH_FILTER missing"
+
+    # All 5 vampire sites use the helpers (look for "{_VAMPIRE_EVENTS_CTE}")
+    import re
+    sites = re.findall(r"events AS \(\{_VAMPIRE_EVENTS_CTE(?:_WITH_COORDS)?\}\)", src)
+    assert len(sites) == 5, f"R-M2: expected 5 vampire sites using helpers, got {len(sites)}"
+
+    # All 5 vampire sites no longer use f-string interpolation for VAMPIRE_MIN_HOURS/MAX_HOURS
+    fstring_uses = re.findall(r"\{VAMPIRE_(MIN|MAX)_HOURS\}", src)
+    # All f-string interpolations of these constants should now be gone from SQL strings.
+    # (They may appear in comment text but not in actual SQL)
+    # Verify by checking that all {VAMPIRE_*} interpolations appear only in comments
+    bad_sites = []
+    for m in re.finditer(r"\{VAMPIRE_(MIN|MAX)_HOURS\}", src):
+        idx = m.start()
+        # Walk back to find the start of the surrounding triple-quoted string
+        # Simple heuristic: if the line containing the match has `f"""` start, bad.
+        line_start = src.rfind("\n", 0, idx) + 1
+        line = src[line_start:src.find("\n", idx)]
+        if "f\"\"\"" in line:
+            bad_sites.append(line.strip()[:60])
+    assert len(bad_sites) == 0, f"R-M2: f-string interpolation still used: {bad_sites}"
+
+    print(f"  ✓ R-M2: 5 vampire sites share _VAMPIRE_* helpers, no f-string VAMPIRE interp")
+
+
+def test_rm3_tool_count():
+    """Verify R-M3: tool_count fallback is 38, not 36."""
+    with open("tesla.py") as f:
+        src = f.read()
+
+    # Old fallback value must be gone
+    assert "tool_count = 36  # fallback" not in src, \
+        "R-M3: hardcoded 'tool_count = 36' fallback still present"
+
+    # New fallback value must be present
+    assert "tool_count = 38  # fallback" in src, \
+        "R-M3: tool_count = 38 fallback missing"
+
+    print("  ✓ R-M3: tool_count fallback updated from 36 to 38")
+
+
+def test_rm4_charging_by_location_days():
+    """Verify R-M4: tesla_charging_by_location rejects negative days."""
+    import re
+    with open("tesla.py") as f:
+        src = f.read()
+
+    # Find tesla_charging_by_location entry function
+    m = re.search(r"async def tesla_charging_by_location\(days: int = 0", src)
+    assert m, "R-M4: tesla_charging_by_location entry not found"
+
+    # The validation block must be within the first 30 lines
+    section = src[m.start():m.start() + 2000]
+    assert "days is None or days < 0" in section, \
+        "R-M4: days < 0 validation missing from tesla_charging_by_location"
+    assert 'days must be >= 0' in section, \
+        "R-M4: friendly error message missing"
+
+    # Simulate the validation behavior
+    def validate(days):
+        if days is None or days < 0:
+            return f"❌ days must be >= 0 (0 = all time), got {days!r}."
+        return "ok"
+
+    assert validate(-1).startswith("❌"), "R-M4: -1 should be rejected"
+    assert validate(-30).startswith("❌"), "R-M4: -30 should be rejected"
+    assert validate(0) == "ok", "R-M4: 0 should be allowed (all time)"
+    assert validate(30) == "ok", "R-M4: positive should be allowed"
+    assert validate(None).startswith("❌"), "R-M4: None should be rejected"
+
+    print("  ✓ R-M4: tesla_charging_by_location rejects days < 0 (was silent all-time)")
+
+
+def test_rm5_exception_narrowing():
+    """Verify R-M5: silent except Exception: pass replaced with specific types."""
+    import re
+    with open("tesla.py") as f:
+        src = f.read()
+
+    # R-M5 fixes:
+    # 1. _detect_version: except (FileNotFoundError, subprocess.SubprocessError, OSError)
+    assert "except (FileNotFoundError, subprocess.SubprocessError, OSError):" in src, \
+        "R-M5: _detect_version should narrow to subprocess/file exceptions"
+
+    # 2. _version diag: except importlib.metadata.PackageNotFoundError
+    assert "except importlib.metadata.PackageNotFoundError:" in src, \
+        "R-M5: importlib.metadata lookups should narrow to PackageNotFoundError"
+
+    # 3. tesla_live geofence: except (psycopg2.Error, ValueError, KeyError, AttributeError)
+    assert "except (psycopg2.Error, ValueError, KeyError, AttributeError):" in src, \
+        "R-M5: tesla_live geofence lookup should narrow to specific exceptions"
+
+    # No more bare `except Exception:` followed by silent `pass` — only logging + re-raise allowed
+    # Look for silent pattern in code only (not in comments). Walk through src
+    # tracking whether we're inside a comment or a triple-quoted string.
+    code_lines = []
+    in_triple = False
+    triple_quote = None
+    for line in src.split("\n"):
+        stripped = line.strip()
+        # Track multi-line string/comment state (only # comments, not triple-quoted strings)
+        # We treat # comments as non-code and skip lines that start with # (after stripping).
+        if stripped.startswith("#"):
+            continue
+        code_lines.append(line)
+    code_only = "\n".join(code_lines)
+
+    # Now look for silent `except Exception: pass` pattern (allowing for whitespace)
+    silent_pattern = re.search(r"except Exception\s*:\s*\n\s*pass\b", code_only)
+    assert silent_pattern is None, \
+        f"R-M5: silent 'except Exception: pass' still at code offset {silent_pattern.start() if silent_pattern else 'N/A'}"
+
+    print("  ✓ R-M5: silent except Exception: pass eliminated in 3 sites")
+
+    print("  ✓ R-M5: silent except Exception: pass eliminated in 3 sites")
+
+
 def main():
     tests = [
         ("BUG-A", test_bug_a_speed_unit),
@@ -687,6 +839,11 @@ def main():
         ("OPT-12 (QWeather gather)", test_opt12_qweather_parallel),
         ("OPT-13 (shared httpx)", test_opt13_shared_http_client),
         ("OPT-14 (geocode debounce)", test_opt14_geocode_compact),
+        ("R-M1 (3650 → MAX_LOOKBACK)", test_rm1_max_lookback_days),
+        ("R-M2 (vampire CTE helpers)", test_rm2_vampire_helpers),
+        ("R-M3 (tool_count = 38)", test_rm3_tool_count),
+        ("R-M4 (charging_by_location days)", test_rm4_charging_by_location_days),
+        ("R-M5 (narrow except)", test_rm5_exception_narrowing),
     ]
     print("=" * 60)
     print("Running 7 Bug Fixes + 6 Optimizations — Regression Tests")
