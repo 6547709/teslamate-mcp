@@ -242,6 +242,19 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
         if cid == 1:
             return [{"battery_level": 75, "ideal_battery_range_km": 350.0}]
         return []
+    if "/* v13:on_this_day_drives */" in s:
+        cid = params[0] if params else None
+        if cid == 1:
+            return [{"start_date": params[1], "end_date": params[1],
+                     "distance": 42.5, "duration_min": 35,
+                     "start_location": "Home", "end_location": "Office"}]
+        return []
+    if "/* v13:on_this_day_charges */" in s:
+        cid = params[0] if params else None
+        if cid == 1:
+            return [{"start_date": params[1], "charge_energy_added": 30.0,
+                     "cost": 18.0, "location": "Supercharger"}]
+        return []
     # ---- monthly_summary (CTE joining drives + charging + vampire) ---------
     # Must be matched BEFORE the generic "lead(ts)" and "from drives" checks
     # because the joined SQL contains both patterns.
@@ -1894,6 +1907,36 @@ def test_v13_features():
               str(_fl_solo)[:200])
     finally:
         tesla._query = _saved_fq
+
+    # ---- Task 18: tesla_on_this_day ----
+    check("v1.3 on_this_day_years Feb 29 skips non-leap",
+          tesla._on_this_day_years(date(2028, 2, 29), 5) == [2024],
+          str(tesla._on_this_day_years(date(2028, 2, 29), 5)))
+    check("v1.3 on_this_day_years normal descending 10",
+          tesla._on_this_day_years(date(2026, 12, 19), 10)
+          == list(range(2025, 2015, -1)))
+    _otd = _json.loads(asyncio.run(tesla.tesla_on_this_day(years_back=3, car_id=1)))
+    _oit = _otd["items"][0]
+    check("v1.3 on_this_day fake memory present",
+          _otd["has_memory"] is True and len(_otd["items"]) == 3
+          and all("year" in it for it in _otd["items"]),
+          str(_otd)[:200])
+    check("v1.3 on_this_day item fields correct",
+          _oit["total_km"] == 42.5 and _oit["trip_count"] == 1
+          and _oit["charge_count"] == 1 and _oit["charge_kwh"] == 30.0
+          and _oit["charge_cost"] == 18.0
+          and _oit["drives"][0]["from"] == "Home"
+          and _oit["drives"][0]["to"] == "Office"
+          and bool(_oit.get("highlight")),
+          str(_oit))
+    _otd_empty = _json.loads(
+        asyncio.run(tesla.tesla_on_this_day(years_back=3, car_id=999)))
+    check("v1.3 on_this_day no data",
+          _otd_empty["has_memory"] is False and _otd_empty["items"] == [],
+          str(_otd_empty)[:150])
+    for _yb in (0, 51):
+        check(f"v1.3 on_this_day years_back={_yb} -> error",
+              asyncio.run(tesla.tesla_on_this_day(years_back=_yb)).startswith("❌"))
 
 
 def main():

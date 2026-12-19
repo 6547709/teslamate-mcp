@@ -9588,6 +9588,143 @@ async def _fleet_overview_compute(days: int) -> str:
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 
+# -- v1.3 On This Day ----------------------------------------------------------
+
+
+def _is_leap_year(year: int) -> bool:
+    return year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+
+
+def _on_this_day_years(today: date, years_back: int) -> list[int]:
+    """Historical years to query for 'on this day', newest first.
+
+    Feb 29 skips non-leap years; the lower bound is 2000.
+    """
+    min_year = max(2000, today.year - years_back)
+    years = []
+    for y in range(today.year - 1, min_year - 1, -1):
+        if today.month == 2 and today.day == 29 and not _is_leap_year(y):
+            continue
+        years.append(y)
+    return years
+
+
+@mcp.tool()
+async def tesla_on_this_day(years_back: int = 10, car_id: int | None = None) -> str:
+    """Memories: what happened on today's month-day in past years.
+
+    Args:
+        years_back: How many years back to search (1-50, default: 10)
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info(f"[TOOL] tesla_on_this_day called: years_back={years_back}")
+    if not isinstance(years_back, int) or isinstance(years_back, bool) \
+            or years_back < 1 or years_back > 50:
+        return "❌ years_back must be between 1 and 50"
+    effective_car_id = _effective_car_id(car_id)
+    today_local = _utcnow().astimezone(USER_TZ).date()
+    mm_dd = today_local.strftime("%m-%d")
+    return await _cached_result(
+        _vkey("on_this_day", effective_car_id, mm_dd, years_back),
+        ttl=3600,
+        fn=lambda: _on_this_day_compute(effective_car_id, today_local, years_back),
+    )
+
+
+async def _on_this_day_compute(
+    effective_car_id: int,
+    today_local: date,
+    years_back: int,
+) -> str:
+    years = _on_this_day_years(today_local, years_back)
+    items = []
+    for year in years:
+        day_start_local = datetime(year, today_local.month, today_local.day, tzinfo=USER_TZ)
+        day_end_local = day_start_local + timedelta(days=1)
+        start_iso = day_start_local.astimezone(timezone.utc).isoformat()
+        end_iso = day_end_local.astimezone(timezone.utc).isoformat()
+
+        drive_rows = await _query_async(
+            """
+            /* v13:on_this_day_drives */
+            SELECT d.start_date, d.end_date, d.distance, d.duration_min,
+                   sa.display_name AS start_location,
+                   ea.display_name AS end_location
+            FROM drives d
+            LEFT JOIN addresses sa ON d.start_address_id = sa.id
+            LEFT JOIN addresses ea ON d.end_address_id = ea.id
+            WHERE d.car_id = %s AND d.end_date IS NOT NULL
+              AND d.start_date >= %s AND d.start_date < %s
+            ORDER BY d.start_date ASC
+            """,
+            (effective_car_id, start_iso, end_iso),
+        )
+        charge_rows = await _query_async(
+            """
+            /* v13:on_this_day_charges */
+            SELECT cp.start_date, cp.charge_energy_added, cp.cost,
+                   COALESCE(gf.name, a.display_name) AS location
+            FROM charging_processes cp
+            LEFT JOIN geofences gf ON gf.id = cp.geofence_id
+            LEFT JOIN addresses a ON a.id = cp.address_id
+            WHERE cp.car_id = %s
+              AND cp.start_date >= %s AND cp.start_date < %s
+            ORDER BY cp.start_date ASC
+            """,
+            (effective_car_id, start_iso, end_iso),
+        )
+        drive_rows = list(drive_rows or [])
+        charge_rows = list(charge_rows or [])
+        if not drive_rows and not charge_rows:
+            continue
+
+        total_km = round(sum(float(r.get("distance") or 0) for r in drive_rows), 1)
+        charge_kwh = round(
+            sum(float(r.get("charge_energy_added") or 0) for r in charge_rows), 2)
+        charge_cost = round(sum(float(r.get("cost") or 0) for r in charge_rows), 2)
+
+        drive_summaries = []
+        for r in drive_rows[:5]:
+            drive_summaries.append({
+                "start": _format_dt(r.get("start_date")),
+                "end": _format_dt(r.get("end_date")),
+                "distance_km": round(float(r.get("distance") or 0), 1),
+                "from": r.get("start_location") or "Unknown",
+                "to": r.get("end_location") or "Unknown",
+            })
+
+        highlight = None
+        if drive_summaries:
+            longest = max(drive_summaries, key=lambda d: d["distance_km"])
+            highlight = (
+                f"最长行程 {longest['distance_km']} km"
+                f"（{longest['from']} → {longest['to']}）"
+            )
+        elif charge_rows:
+            highlight = f"充电 {len(charge_rows)} 次，共 {charge_kwh} kWh"
+
+        items.append({
+            "year": year,
+            "total_km": total_km,
+            "trip_count": len(drive_rows),
+            "charge_count": len(charge_rows),
+            "charge_kwh": charge_kwh,
+            "charge_cost": charge_cost,
+            "drives": drive_summaries,
+            "highlight": highlight,
+        })
+
+    result = {
+        "today_local": today_local.strftime("%m-%d"),
+        "current_year": today_local.year,
+        "years_back": years_back,
+        "years_checked": len(years),
+        "has_memory": len(items) > 0,
+        "items": items,
+    }
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
 # -- Entry point ---------------------------------------------------------------
 
 if __name__ == "__main__":
