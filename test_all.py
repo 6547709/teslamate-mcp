@@ -207,6 +207,12 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
              "duration_min": 35, "start_ideal_range_km": 400.0,
              "end_ideal_range_km": 325.0, "outside_temp_avg": 30.0},
         ]
+    if "/* v13:insights_drives */" in s:
+        return []
+    if "/* v13:insights_charging */" in s:
+        return []
+    if "/* v13:insights_vampire */" in s:
+        return []
     # ---- monthly_summary (CTE joining drives + charging + vampire) ---------
     # Must be matched BEFORE the generic "lead(ts)" and "from drives" checks
     # because the joined SQL contains both patterns.
@@ -1710,6 +1716,52 @@ def test_v13_features():
     _rc_tool = _json.loads(asyncio.run(tesla.tesla_route_compare(min_trips=3)))
     check("v1.3 route_compare tool returns routes",
           _rc_tool["route_count"] >= 1 and _rc_tool["routes"][0]["trips"] == 4)
+
+    # ---- Task 15: tesla_period_insights ----
+    _pd, _ph = tesla._calc_period_deltas(
+        {"km": 150, "trips": 5, "driving_min": 100},
+        {"km": 100, "trips": 4, "driving_min": 80})
+    check("v1.3 period_deltas 50% up",
+          _pd["km"]["change_pct"] == 50.0 and _pd["km"]["direction"] == "up",
+          str(_pd.get("km")))
+    check("v1.3 period_deltas highlights non-empty <=3",
+          isinstance(_ph, list) and 0 < len(_ph) <= 3, str(_ph))
+    _pd_zero, _ = tesla._calc_period_deltas({"km": 20}, {"km": 0})
+    check("v1.3 period_deltas prev zero -> pct None, up",
+          _pd_zero["km"]["change_pct"] is None and _pd_zero["km"]["direction"] == "up")
+    _pd_flat, _ = tesla._calc_period_deltas({"km": 0}, {"km": 0})
+    check("v1.3 period_deltas both zero -> flat",
+          _pd_flat["km"]["direction"] == "flat")
+
+    _saved_now = tesla._utcnow
+    try:
+        tesla._utcnow = lambda: datetime(2026, 1, 7, 4, 30, tzinfo=timezone.utc)
+        _wk = _json.loads(asyncio.run(tesla.tesla_period_insights(period="week")))
+        check("v1.3 period_insights week starts local Monday",
+              _wk["current_window"]["start"] == "2026-01-04T16:00:00+00:00",
+              _wk["current_window"]["start"])
+        _wd1 = (datetime.fromisoformat(_wk["current_window"]["end"])
+                - datetime.fromisoformat(_wk["current_window"]["start"]))
+        _wd2 = (datetime.fromisoformat(_wk["previous_window"]["end"])
+                - datetime.fromisoformat(_wk["previous_window"]["start"]))
+        check("v1.3 period_insights week equal-length windows",
+              _wd1 == _wd2 and _wk["comparison_basis"] == "equal_length",
+              f"{_wd1} vs {_wd2}")
+        tesla._utcnow = lambda: datetime(2026, 3, 5, 2, 0, tzinfo=timezone.utc)
+        _mo = _json.loads(asyncio.run(tesla.tesla_period_insights(period="month")))
+        check("v1.3 period_insights month starts local month first",
+              _mo["current_window"]["start"] == "2026-02-28T16:00:00+00:00",
+              _mo["current_window"]["start"])
+        _md1 = (datetime.fromisoformat(_mo["current_window"]["end"])
+                - datetime.fromisoformat(_mo["current_window"]["start"]))
+        _md2 = (datetime.fromisoformat(_mo["previous_window"]["end"])
+                - datetime.fromisoformat(_mo["previous_window"]["start"]))
+        check("v1.3 period_insights month equal-length windows", _md1 == _md2,
+              f"{_md1} vs {_md2}")
+    finally:
+        tesla._utcnow = _saved_now
+    check("v1.3 period_insights invalid period -> error",
+          asyncio.run(tesla.tesla_period_insights(period="day")).startswith("❌"))
 
 
 def main():

@@ -8947,6 +8947,304 @@ async def _route_compare_compute(
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 
+# -- v1.3 Period Insights ------------------------------------------------------
+
+
+def _period_windows(period: str, now_utc: datetime) -> tuple[datetime, datetime, datetime, datetime]:
+    """Return (cur_start, cur_end, prev_start, prev_end) as UTC datetimes.
+
+    current starts at local Monday 00:00 (week) or local month day 1 00:00
+    (month) and ends at now. previous starts at the previous natural period
+    start and has the same length as current (fair sliding comparison).
+    """
+    local_now = now_utc.astimezone(USER_TZ)
+    if period == "week":
+        local_start = (local_now - timedelta(days=local_now.weekday())).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        cur_start = local_start.astimezone(timezone.utc)
+        cur_end = now_utc
+        length = cur_end - cur_start
+        prev_start = cur_start - timedelta(days=7)
+        prev_end = prev_start + length
+    else:
+        local_start = local_now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        cur_start = local_start.astimezone(timezone.utc)
+        cur_end = now_utc
+        length = cur_end - cur_start
+        if local_start.month == 1:
+            prev_local = local_start.replace(year=local_start.year - 1, month=12)
+        else:
+            prev_local = local_start.replace(month=local_start.month - 1)
+        prev_start = prev_local.astimezone(timezone.utc)
+        prev_end = prev_start + length
+    return cur_start, cur_end, prev_start, prev_end
+
+
+def _aggregate_insight_window(
+    drives: list[dict],
+    charging: list[dict],
+    vampire: list[dict],
+    kwh_per_km: float,
+    start: datetime,
+    end: datetime,
+) -> dict:
+    km = 0.0
+    trips = 0
+    driving_min = 0.0
+    drive_kwh = 0.0
+    for r in drives:
+        dt = _coerce_dt(r.get("start_date"))
+        if dt is None or not (start <= dt < end):
+            continue
+        trips += 1
+        km += float(r.get("distance") or 0)
+        driving_min += float(r.get("duration_min") or 0)
+        energy = _drive_kwh(r, kwh_per_km)
+        if energy is not None:
+            drive_kwh += energy
+
+    sessions = 0
+    charge_kwh = 0.0
+    recorded_cost = 0.0
+    for r in charging:
+        dt = _coerce_dt(r.get("start_date"))
+        if dt is None or not (start <= dt < end):
+            continue
+        sessions += 1
+        charge_kwh += float(r.get("charge_energy_added") or 0)
+        recorded_cost += float(r.get("cost") or 0)
+    cost_estimated = recorded_cost <= 0 and charge_kwh > 0
+    charge_cost = round(charge_kwh * ELECTRICITY_RATE_RMB, 2) if cost_estimated else round(recorded_cost, 2)
+
+    vampire_events = 0
+    drain_total = 0.0
+    for r in vampire:
+        dt = _coerce_dt(r.get("ts"))
+        if dt is None or not (start <= dt < end):
+            continue
+        vampire_events += 1
+        drain_total += float(r.get("drain") or 0)
+
+    avg_wh = round(drive_kwh / km * 1000.0, 1) if km > 0 else None
+    return {
+        "km": round(km, 1),
+        "trips": trips,
+        "driving_min": round(driving_min, 1),
+        "drive_kwh": round(drive_kwh, 2),
+        "avg_wh_per_km": avg_wh,
+        "charge_sessions": sessions,
+        "charge_kwh": round(charge_kwh, 2),
+        "charge_cost": charge_cost,
+        "cost_estimated": cost_estimated,
+        "vampire_events": vampire_events,
+        "vampire_drain_pct_total": round(drain_total, 1),
+    }
+
+
+def _calc_period_deltas(current: dict, previous: dict) -> tuple[dict, list[str]]:
+    """Compare two period summaries; returns (deltas, chinese highlights)."""
+    metric_meta = {
+        "km": ("行驶里程", "km", 1),
+        "trips": ("行程次数", "次", 0),
+        "driving_min": ("驾驶时长", "分钟", 1),
+        "avg_wh_per_km": ("平均电耗", "Wh/km", 1),
+        "charge_kwh": ("充电量", "kWh", 2),
+        "charge_cost": ("充电费用", "元", 2),
+        "charge_sessions": ("充电次数", "次", 0),
+        "vampire_events": ("驻车掉电次数", "次", 0),
+        "vampire_drain_pct_total": ("驻车掉电累计", "%", 1),
+    }
+    deltas: dict = {}
+    for key in metric_meta:
+        cur = float(current.get(key) or 0)
+        prev = float(previous.get(key) or 0)
+        change_pct = round((cur - prev) / prev * 100.0, 1) if prev != 0 else None
+        if cur > prev:
+            direction = "up"
+        elif cur < prev:
+            direction = "down"
+        else:
+            direction = "flat"
+        deltas[key] = {
+            "current": cur,
+            "previous": prev,
+            "change_pct": change_pct,
+            "direction": direction,
+        }
+
+    highlights: list[str] = []
+    changed = [
+        (key, d) for key, d in deltas.items()
+        if d["direction"] != "flat" and (d["current"] != 0 or d["previous"] != 0)
+    ]
+
+    def _fmt_val(val: float, digits: int) -> str:
+        return f"{val:.{digits}f}" if digits else f"{int(round(val))}"
+
+    ranked = sorted(
+        changed,
+        key=lambda kv: (
+            abs(kv[1]["change_pct"]) if kv[1]["change_pct"] is not None else 9999.0
+        ),
+        reverse=True,
+    )
+    if ranked:
+        key, d = ranked[0]
+        label, unit, digits = metric_meta[key]
+        if d["change_pct"] is None:
+            highlights.append(
+                f"{label}由上期 {_fmt_val(d['previous'], digits)}{unit} 变为 "
+                f"{_fmt_val(d['current'], digits)}{unit}。"
+            )
+        else:
+            verb = "上升" if d["direction"] == "up" else "下降"
+            highlights.append(
+                f"{label} {_fmt_val(d['current'], digits)}{unit}，较上期{verb} "
+                f"{abs(d['change_pct'])}%。"
+            )
+
+    for key in ("km", "charge_cost"):
+        if len(highlights) >= 2:
+            break
+        d = deltas[key]
+        if key == "km" and ranked and ranked[0][0] == "km":
+            continue
+        if d["direction"] == "flat" or (d["current"] == 0 and d["previous"] == 0):
+            continue
+        label, unit, digits = metric_meta[key]
+        if d["change_pct"] is None:
+            highlights.append(
+                f"{label}为 {_fmt_val(d['current'], digits)}{unit}（上期无数据）。"
+            )
+        else:
+            verb = "上升" if d["direction"] == "up" else "下降"
+            highlights.append(
+                f"{label} {_fmt_val(d['current'], digits)}{unit}，较上期{verb} "
+                f"{abs(d['change_pct'])}%。"
+            )
+
+    if len(highlights) < 3 and current.get("cost_estimated") and current.get("charge_kwh", 0) > 0:
+        highlights.append("本期充电费用按默认电价估算（recorded cost 为 0）。")
+
+    if len(highlights) < 3 and deltas["vampire_events"]["current"] > 0:
+        highlights.append(
+            f"本期发生 {int(deltas['vampire_events']['current'])} 次驻车掉电，"
+            f"累计掉电 {deltas['vampire_drain_pct_total']['current']:.1f}%。"
+        )
+
+    if not highlights:
+        if any(d["current"] != 0 or d["previous"] != 0 for d in deltas.values()):
+            highlights.append("本期与上期数据基本持平。")
+        else:
+            highlights.append("本期暂无行驶或充电记录。")
+
+    return deltas, highlights[:3]
+
+
+@mcp.tool()
+async def tesla_period_insights(period: str = "week", car_id: int | None = None) -> str:
+    """This week/month vs previous equal-length period comparison with insights.
+
+    Args:
+        period: "week" (local Monday 00:00 to now) or "month" (local 1st to now)
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info(f"[TOOL] tesla_period_insights called: period={period}")
+    if period not in ("week", "month"):
+        return "❌ period must be 'week' or 'month'"
+    effective_car_id = _effective_car_id(car_id)
+    now_utc = _utcnow()
+    cur_start, cur_end, prev_start, prev_end = _period_windows(period, now_utc)
+    return await _cached_result(
+        _vkey("period_insights", effective_car_id, period, cur_start.isoformat()),
+        ttl=300,
+        fn=lambda: _period_insights_compute(
+            effective_car_id, period, cur_start, cur_end, prev_start, prev_end
+        ),
+    )
+
+
+async def _period_insights_compute(
+    effective_car_id: int,
+    period: str,
+    cur_start: datetime,
+    cur_end: datetime,
+    prev_start: datetime,
+    prev_end: datetime,
+) -> str:
+    kwh_per_km = _get_car_config(effective_car_id)["kwh_per_km"]
+    cs, ce = cur_start.isoformat(), cur_end.isoformat()
+    ps, pe = prev_start.isoformat(), prev_end.isoformat()
+
+    drive_rows = await _query_async(
+        """
+        /* v13:insights_drives */
+        SELECT start_date, distance, duration_min,
+               start_ideal_range_km, end_ideal_range_km
+        FROM drives
+        WHERE car_id = %s AND end_date IS NOT NULL
+          AND ((start_date >= %s AND start_date < %s)
+               OR (start_date >= %s AND start_date < %s))
+        ORDER BY start_date ASC
+        """,
+        (effective_car_id, cs, ce, ps, pe),
+    )
+    charge_rows = await _query_async(
+        """
+        /* v13:insights_charging */
+        SELECT start_date, charge_energy_added, cost
+        FROM charging_processes
+        WHERE car_id = %s AND end_date IS NOT NULL
+          AND ((start_date >= %s AND start_date < %s)
+               OR (start_date >= %s AND start_date < %s))
+        ORDER BY start_date ASC
+        """,
+        (effective_car_id, cs, ce, ps, pe),
+    )
+    vampire_rows = await _query_async(
+        f"""
+        /* v13:insights_vampire */
+        WITH events AS ({_VAMPIRE_EVENTS_CTE}),
+        ordered AS ({_VAMPIRE_ORDERED_CTE})
+        SELECT ts,
+               (battery_level - next_battery_level) AS drain,
+               EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 AS hours_gap
+        FROM ordered
+        WHERE kind = 'drive_end'
+          AND next_kind IN ('drive_start', 'charge_start')
+          AND next_ts IS NOT NULL
+          AND ((ts >= %s AND ts < %s) OR (ts >= %s AND ts < %s))
+          AND (battery_level - next_battery_level) > 0
+          AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 >= %s
+          AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 <= %s
+        ORDER BY ts ASC
+        """,
+        (effective_car_id, effective_car_id, effective_car_id,
+         cs, ce, ps, pe, VAMPIRE_MIN_HOURS, VAMPIRE_MAX_HOURS),
+    )
+
+    current = _aggregate_insight_window(
+        list(drive_rows or []), list(charge_rows or []), list(vampire_rows or []),
+        kwh_per_km, cur_start, cur_end)
+    previous = _aggregate_insight_window(
+        list(drive_rows or []), list(charge_rows or []), list(vampire_rows or []),
+        kwh_per_km, prev_start, prev_end)
+    deltas, highlights = _calc_period_deltas(current, previous)
+
+    result = {
+        "period": period,
+        "current_window": {"start": cs, "end": ce},
+        "previous_window": {"start": ps, "end": pe},
+        "comparison_basis": "equal_length",
+        "current": current,
+        "previous": previous,
+        "deltas": deltas,
+        "highlights": highlights,
+    }
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
 # -- Entry point ---------------------------------------------------------------
 
 if __name__ == "__main__":
