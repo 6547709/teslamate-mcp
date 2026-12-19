@@ -6787,6 +6787,202 @@ async def _annual_review_compute(effective_car_id: int, year: int) -> str:
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 
+def _coerce_date(raw) -> date:
+    """Coerce a DB date/datetime/string value into a python date."""
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    return date.fromisoformat(str(raw)[:10])
+
+
+def _calc_streaks(active_dates: list[date], today: date) -> dict:
+    """Longest and current consecutive-day streaks from a set of active dates."""
+    dates = sorted(set(active_dates))
+    best_start = best_end = None
+    best_len = 0
+    run_start = prev = None
+    run_len = 0
+    for d in dates:
+        if prev is not None and d == prev + timedelta(days=1):
+            run_len += 1
+        else:
+            run_start = d
+            run_len = 1
+        if run_len > best_len:
+            best_len = run_len
+            best_start = run_start
+            best_end = d
+        prev = d
+
+    current = 0
+    date_set = set(dates)
+    if today in date_set:
+        anchor = today
+    elif (today - timedelta(days=1)) in date_set:
+        anchor = today - timedelta(days=1)
+    else:
+        anchor = None
+    if anchor is not None:
+        cur = anchor
+        while cur in date_set:
+            current += 1
+            cur -= timedelta(days=1)
+
+    return {
+        "longest": {
+            "start": best_start.isoformat() if best_start else None,
+            "end": best_end.isoformat() if best_end else None,
+            "days": best_len,
+        },
+        "current": current,
+    }
+
+
+def _heatmap_level(value: float, thresholds: tuple[float, ...]) -> int:
+    """Map a non-negative value to heat level 0..4 using ascending thresholds."""
+    if value is None or value <= 0:
+        return 0
+    return min(4, 1 + sum(1 for t in thresholds if value > t))
+
+
+@mcp.tool()
+async def tesla_driving_heatmap(
+    year: int | None = None,
+    metric: str = "distance",
+    car_id: int | None = None,
+) -> str:
+    """GitHub-style driving calendar heatmap for a year, plus streaks.
+
+    JSON numeric fields are canonical metric (km, kWh, minutes, trip count).
+    Args:
+        year: Calendar year in USER_TZ (default: current year)
+        metric: One of "distance", "trips", "energy", "duration"
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info(f"[TOOL] tesla_driving_heatmap called: year={year}, metric={metric}")
+    allowed = ("distance", "trips", "energy", "duration")
+    if metric not in allowed:
+        return f"❌ metric must be one of: {', '.join(allowed)}"
+    effective_car_id = _effective_car_id(car_id)
+    now_year = _utcnow().astimezone(USER_TZ).year
+    target_year = now_year if year is None else year
+    if not isinstance(target_year, int) or target_year < 2000 or target_year > 2100:
+        return "❌ year must be between 2000 and 2100"
+    ttl = 300 if target_year == now_year else 86400
+    return await _cached_result(
+        _vkey("heatmap", effective_car_id, target_year, metric),
+        ttl=ttl,
+        fn=lambda: _driving_heatmap_compute(effective_car_id, target_year, metric),
+    )
+
+
+async def _driving_heatmap_compute(effective_car_id: int, year: int, metric: str) -> str:
+    start, end = _year_bounds_tz(year)
+    kwh_per_km = _get_car_config(effective_car_id)["kwh_per_km"]
+    rows = await _query_async(
+        """
+        /* v13:heatmap_daily */
+        SELECT ((d.start_date AT TIME ZONE 'UTC') AT TIME ZONE %s)::date AS local_date,
+               COALESCE(SUM(d.distance), 0) AS distance,
+               COUNT(*) AS trips,
+               COALESCE(SUM(d.duration_min), 0) AS duration_min,
+               COALESCE(SUM(CASE WHEN d.start_ideal_range_km IS NOT NULL
+                                  AND d.end_ideal_range_km IS NOT NULL
+                                 THEN d.start_ideal_range_km - d.end_ideal_range_km
+                                 ELSE 0 END), 0) AS range_delta
+        FROM drives d
+        WHERE d.car_id = %s AND d.start_date >= %s AND d.start_date < %s
+        GROUP BY 1
+        ORDER BY 1
+        """,
+        (TIMEZONE, effective_car_id, start.isoformat(), end.isoformat()),
+    )
+    if not rows:
+        return json.dumps({
+            "year": year, "metric": metric,
+            "note": f"No drives recorded in {year}.",
+        }, ensure_ascii=False, indent=2)
+
+    unit = {"distance": "km", "trips": "trips", "energy": "kWh", "duration": "min"}[metric]
+    daily: dict[date, float] = {}
+    detail: dict[date, dict] = {}
+    for r in rows:
+        d = _coerce_date(r.get("local_date"))
+        if d.year != year:
+            continue
+        km = float(r.get("distance") or 0)
+        trips = int(r.get("trips") or 0)
+        dur = int(r.get("duration_min") or 0)
+        kwh = float(r.get("range_delta") or 0) * kwh_per_km
+        detail[d] = {"km": km, "trips": trips, "duration_min": dur, "kwh": kwh}
+        daily[d] = {"distance": km, "trips": float(trips),
+                    "energy": kwh, "duration": float(dur)}[metric]
+
+    active_dates = sorted(d for d in detail if detail[d]["trips"] > 0)
+    today = _utcnow().astimezone(USER_TZ).date()
+    streaks = _calc_streaks(active_dates, today)
+
+    nonzero = sorted(v for v in daily.values() if v > 0)
+    if nonzero:
+        thresholds = tuple(nonzero[int((len(nonzero) - 1) * q)] for q in (0.5, 0.75, 0.9, 0.99))
+        thresholds = tuple(sorted(thresholds))
+    else:
+        thresholds = (0.0, 0.0, 0.0, 0.0)
+
+    legend_chars = "·▁▃▅▇"
+    first = date(year, 1, 1)
+    last = date(year, 12, 31)
+    cursor = first - timedelta(days=first.weekday())
+    grid_lines: list[str] = []
+    while cursor <= last:
+        chars = []
+        for offset in range(7):
+            d = cursor + timedelta(days=offset)
+            if d.year != year:
+                chars.append(" ")
+            else:
+                chars.append(legend_chars[_heatmap_level(daily.get(d, 0.0), thresholds)])
+        grid_lines.append("".join(chars))
+        cursor += timedelta(days=7)
+
+    monthly = [{"month": m, "value": 0.0} for m in range(1, 13)]
+    for d, v in daily.items():
+        monthly[d.month - 1]["value"] += v
+    for entry in monthly:
+        entry["value"] = round(entry["value"], 1)
+
+    weekday_totals = [0.0] * 7
+    for d, v in daily.items():
+        weekday_totals[d.weekday()] += v
+    weekday_names = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+    best_wd = max(range(7), key=lambda i: weekday_totals[i])
+    best_day_date = max(daily, key=lambda d: daily[d]) if daily else None
+    best_month = max(monthly, key=lambda e: e["value"])
+
+    result = {
+        "year": year,
+        "metric": metric,
+        "unit": unit,
+        "total_value": round(sum(daily.values()), 1),
+        "active_days": len(active_dates),
+        "longest_streak": streaks["longest"],
+        "current_streak": streaks["current"],
+        "best_day": {
+            "date": best_day_date.isoformat() if best_day_date else None,
+            "value": round(daily[best_day_date], 1) if best_day_date else 0.0,
+        },
+        "best_weekday": {"weekday": best_wd, "name": weekday_names[best_wd],
+                         "value": round(weekday_totals[best_wd], 1)},
+        "best_month": {"month": best_month["month"], "value": best_month["value"]},
+        "monthly": monthly,
+        "grid_lines": grid_lines,
+        "levels_legend": {"0": legend_chars[0], "1": legend_chars[1],
+                          "2": legend_chars[2], "3": legend_chars[3], "4": legend_chars[4]},
+    }
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
 # -- Entry point ---------------------------------------------------------------
 
 if __name__ == "__main__":

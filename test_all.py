@@ -80,6 +80,12 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
                 {"name": "Home", "visits": 35, "km": 600.0}]
     if "/* v13:annual_prev */" in s:
         return [{"km": 600.0, "trips": 13, "charge_kwh": 190.0, "charge_cost": 114.0}]
+    if "/* v13:heatmap_daily */" in s:
+        return [
+            {"local_date": "2025-03-03", "distance": 30.0, "trips": 2, "duration_min": 45, "range_delta": 20.0},
+            {"local_date": "2025-03-04", "distance": 50.0, "trips": 3, "duration_min": 70, "range_delta": 33.0},
+            {"local_date": "2025-03-05", "distance": 20.0, "trips": 1, "duration_min": 25, "range_delta": 14.0},
+        ]
     # ---- monthly_summary (CTE joining drives + charging + vampire) ---------
     # Must be matched BEFORE the generic "lead(ts)" and "from drives" checks
     # because the joined SQL contains both patterns.
@@ -1138,6 +1144,38 @@ def test_v13_features():
           asyncio.run(tesla.tesla_annual_review(year=1999)).startswith("❌"))
     check("v1.3 annual_review uses USER_TZ year bounds",
           "_year_bounds_tz" in inspect.getsource(tesla._annual_review_compute))
+
+    # ---- Task 4: tesla_driving_heatmap ----
+    _st = tesla._calc_streaks(
+        [date(2026, 1, 1), date(2026, 1, 2), date(2026, 1, 3), date(2026, 1, 5)],
+        date(2026, 1, 5),
+    )
+    check("v1.3 _calc_streaks longest run",
+          _st["longest"]["days"] == 3
+          and _st["longest"]["start"] == "2026-01-01"
+          and _st["longest"]["end"] == "2026-01-03",
+          str(_st))
+    check("v1.3 _calc_streaks current streak ends yesterday",
+          _st["current"] == 1, str(_st))
+    _st2 = tesla._calc_streaks([date(2026, 1, 4), date(2026, 1, 5)], date(2026, 1, 6))
+    check("v1.3 _calc_streaks current streak ending yesterday counts",
+          _st2["current"] == 2, str(_st2))
+    check("v1.3 _heatmap_level boundaries",
+          tesla._heatmap_level(0, (10, 20, 30)) == 0
+          and tesla._heatmap_level(5, (10, 20, 30)) == 1
+          and tesla._heatmap_level(10, (10, 20, 30)) == 1
+          and tesla._heatmap_level(11, (10, 20, 30)) == 2
+          and tesla._heatmap_level(99, (10, 20, 30)) == 4)
+    _hm = _json.loads(asyncio.run(tesla.tesla_driving_heatmap(year=2025)))
+    check("v1.3 driving_heatmap active days and best day",
+          _hm["active_days"] == 3
+          and _hm["best_day"]["date"] == "2025-03-04"
+          and _hm["best_day"]["value"] == 50.0,
+          str(_hm.get("best_day")))
+    check("v1.3 driving_heatmap grid lines",
+          len(_hm["grid_lines"]) in (53, 54), f"len={len(_hm.get('grid_lines', []))}")
+    check("v1.3 driving_heatmap invalid metric -> error",
+          asyncio.run(tesla.tesla_driving_heatmap(metric="bogus")).startswith("❌"))
 
 
 def main():
