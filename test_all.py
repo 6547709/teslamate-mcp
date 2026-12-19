@@ -2328,6 +2328,111 @@ def test_v13_features():
     check("v1.3 review share card empty month -> error",
           _mc_empty_card.startswith("❌"), _mc_empty_card[:120])
 
+    # ---- Real-data integration fixes (v1.3.0 remote smoke test) ----
+    _saved_qa, _saved_qa1 = tesla._query_async, tesla._query_one_async
+    _cap_sql: list[str] = []
+
+    async def _cap_query(sql, params=()):
+        _cap_sql.append(sql)
+        s = " ".join(sql.lower().split())
+        if "v13:stability_sessions" in s:
+            return [{"id": 1, "start_date": _NOW, "end_date": _NOW,
+                     "duration_min": 30, "start_battery_level": 20,
+                     "end_battery_level": 80, "charge_energy_added": 20.0,
+                     "location": "Home"}]
+        return []
+
+    async def _cap_query_one(sql, params=()):
+        _cap_sql.append(sql)
+        s = " ".join(sql.lower().split())
+        if "v13:curve_meta" in s:
+            return {"id": 1, "start_date": _NOW, "end_date": _NOW,
+                    "duration_min": 30, "start_battery_level": 20,
+                    "end_battery_level": 80, "charge_energy_added": 20.0,
+                    "cost": None, "location": "Home"}
+        return None
+
+    try:
+        tesla._query_async, tesla._query_one_async = _cap_query, _cap_query_one
+        asyncio.run(tesla._charging_curve_data(1, 1, 0))
+        asyncio.run(tesla._charging_stability_compute(1, 90))
+        asyncio.run(tesla._route_compare_compute(1, 3, None, 10))
+        asyncio.run(tesla._records_book_data(1, None))
+    finally:
+        tesla._query_async, tesla._query_one_async = _saved_qa, _saved_qa1
+
+    def _cap_find(marker):
+        for raw in _cap_sql:
+            if marker in raw:
+                return " ".join(raw.lower().split())
+        return ""
+
+    _curve_sql = _cap_find("v13:curve_samples")
+    _stab_sql = _cap_find("v13:stability_samples")
+    _route_sql = _cap_find("v13:route_compare")
+    _elev_sql = _cap_find("v13:records_elevation")
+    check("v1.3 review charges SQL uses real TeslaMate column names",
+          "charger_actual_current as charger_current" in _curve_sql
+          and "charger_actual_current as charger_current" in _stab_sql
+          and "charger_phase" not in _curve_sql,
+          f"curve={_curve_sql[:240]} stab={_stab_sql[:240]}")
+    check("v1.3 review route_compare excludes same-address micro trips",
+          "d.start_address_id <> d.end_address_id" in _route_sql,
+          _route_sql[:240])
+    check("v1.3 review records elevation filters GPS outliers",
+          "elevation between -500 and 6000" in _elev_sql,
+          _elev_sql[:240])
+
+    _ann_share = tesla._render_share_markdown(
+        "annual",
+        {"year": 2026,
+         "summary": {"total_km": 100.0, "trips": 1, "active_days": 1,
+                     "drive_kwh": None, "charge_sessions": 0,
+                     "charge_kwh": 0.0, "charge_cost": 0.0},
+         "extremes": {"coldest_drive_c": -5.0, "hottest_drive_c": 30.0}},
+        False)
+    check("v1.3 review annual share card null energy -> N/A",
+          "平均能耗：N/A" in _ann_share and "0.0 Wh/km" not in _ann_share,
+          _ann_share)
+    _ann_data = asyncio.run(tesla._annual_review_data(1, 2025))
+    check("v1.3 review annual share_card markdown uses °C",
+          "°C" in _ann_data.get("share_card_markdown", "")
+          and "degC" not in _ann_data.get("share_card_markdown", ""),
+          _ann_data.get("share_card_markdown", ""))
+    _pd_null, _ph_null = tesla._calc_period_deltas(
+        {"km": 10.0, "avg_wh_per_km": None},
+        {"km": 5.0, "avg_wh_per_km": None})
+    check("v1.3 review period_deltas null avg_wh stays None",
+          _pd_null["avg_wh_per_km"]["current"] is None
+          and _pd_null["avg_wh_per_km"]["previous"] is None
+          and _pd_null["avg_wh_per_km"]["direction"] == "n/a"
+          and not any("电耗" in h for h in _ph_null),
+          str(_pd_null["avg_wh_per_km"]))
+    _rr_zero_cfg = tesla._calc_real_range(_rr_rows, _zero_cfg)
+    check("v1.3 review real_range zero config rated_range None",
+          _rr_zero_cfg["rated_range_km"] is None
+          and _rr_zero_cfg["estimated_full_range_km"] is None,
+          str({k: _rr_zero_cfg.get(k) for k in ("rated_range_km", "estimated_full_range_km")}))
+    import xml.etree.ElementTree as _ET
+    _svg_long = tesla._render_share_svg(
+        "drive",
+        {"drive": {"start": "2026-01-01 10:00", "start_location": "A" * 80,
+                   "end_location": "B" * 80, "distance_km": 10.0,
+                   "duration_min": 20},
+         "energy_estimated_kwh": None, "wh_per_km": None,
+         "elevation_gain_m": 0, "elevation_loss_m": 0},
+        False)
+    _svg_root = _ET.fromstring(_svg_long)
+    _svg_texts = [el.text or "" for el in _svg_root.iter() if el.tag.endswith("text")]
+    import unicodedata as _ud
+    def _tw(s):
+        return sum(2 if _ud.east_asian_width(ch) in ("W", "F") else 1 for ch in s)
+    check("v1.3 review share card SVG wraps long lines",
+          len(_svg_texts) > 5
+          and all(_tw(t) <= 44 for t in _svg_texts[1:-1])
+          and any(t.endswith("…") or len(t) < 80 for t in _svg_texts[1:-1]),
+          str([(len(t), _tw(t)) for t in _svg_texts]))
+
 
 def main():
     test_unit()

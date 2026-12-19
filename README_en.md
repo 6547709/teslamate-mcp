@@ -11,6 +11,8 @@ A Model Context Protocol (MCP) server providing Tesla vehicle analytics through 
 ## ✨ What's New in v1.3.0 — Mytess-Inspired Insights & Sharing
 
 > **0 database changes**. Tool count 38 → **57**, all read-only queries. `git pull` or pull the new image to upgrade — no migration or downtime.
+>
+> **v1.3.1 patch (2026-12-19)**: after real-database testing, fixed `charges` column names that made charging curve/stability report telemetry unavailable, annual share card showing `0.0 Wh/km` without energy config, period comparison rendering null energy as `0`, SVG long-text overflow, route comparison same-address micro-trip flooding, and bogus GPS elevation records.
 
 ### 🆕 19 new tools
 
@@ -35,7 +37,7 @@ A Model Context Protocol (MCP) server providing Tesla vehicle analytics through 
 ### 🔄 Deploy
 
 ```bash
-docker pull ghcr.io/6547709/teslamate-mcp:1.3.0   # or :latest
+docker pull ghcr.io/6547709/teslamate-mcp:1.3.1   # or :latest
 ```
 
 ---

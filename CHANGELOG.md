@@ -9,6 +9,40 @@
 
 All notable changes are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.1] - 2026-12-19
+
+### 中文
+
+真实 TeslaMate 数据库端到端验证后的补丁版本 —— **0 项数据库改动**。
+
+#### 🐛 修复
+
+- `tesla_charging_curve` / `tesla_charging_stability`：SQL 使用了不存在的 `charges.charger_current` / `charger_phase` 列（TeslaMate 实际列名为 `charger_actual_current` / `charger_phases`），导致采样遥测被误判为不可用。现已改用真实列名，充电曲线与交流充电稳定性恢复工作
+- `generate_share_card` annual 卡片：未配置车辆能耗参数时不再错误显示 `平均能耗：0.0 Wh/km`，改为 `N/A`
+- `tesla_period_insights`：`avg_wh_per_km` 缺失时 `deltas` 保持 `null`（`direction: "n/a"`），不再伪装成 `0.0`
+- `tesla_annual_review.share_card_markdown`：温度统一使用 `°C` / `°F`，与其他分享卡一致
+- `tesla_real_range`：未配置车辆能耗参数时 `rated_range_km` 返回 `null` 并给出明确提示，不再暴露占位值 `1.0`
+- `tesla_route_compare`：排除起终点地址相同的微行程（如 0.1 km 挪车），避免刷屏掩盖真实通勤路线
+- `tesla_records_book`：海拔记录过滤明显异常 GPS 值（保留 -500m ~ 6000m）
+- `generate_share_card` SVG：长地址/路线按显示宽度自动换行，避免超出 600px 卡片宽度
+- 补充上述问题的回归测试（365 项全部通过），并修正设计文档中的 `charges` 列名
+
+### English
+
+Patch release after end-to-end testing against a real TeslaMate database — **0 database changes**.
+
+#### 🐛 Fixes
+
+- `tesla_charging_curve` / `tesla_charging_stability`: SQL referenced nonexistent `charges.charger_current` / `charger_phase` columns (TeslaMate uses `charger_actual_current` / `charger_phases`), so per-sample telemetry was wrongly reported unavailable. Now uses the real column names, restoring the charging curve and AC stability tools
+- `generate_share_card` annual card: no longer renders `0.0 Wh/km` when car energy config is unset; shows `N/A`
+- `tesla_period_insights`: missing `avg_wh_per_km` stays `null` in `deltas` (`direction: "n/a"`) instead of becoming `0.0`
+- `tesla_annual_review.share_card_markdown`: temperatures now use `°C` / `°F` consistently with other share cards
+- `tesla_real_range`: `rated_range_km` is `null` with a clear note when car energy config is missing, instead of leaking the `1.0` placeholder
+- `tesla_route_compare`: excludes same start/end address micro-trips (e.g. 0.1 km shuffles) that flooded the top routes
+- `tesla_records_book`: elevation records filter obvious GPS outliers (keeps -500m to 6000m)
+- `generate_share_card` SVG: long addresses/routes wrap by display width instead of overflowing the 600px card
+- Added regression tests for all of the above (365 checks passing) and corrected `charges` column names in the design doc
+
 ## [1.3.0] - 2026-12-19
 
 ### 中文

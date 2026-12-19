@@ -157,7 +157,7 @@
 - `compare_count`：0 = 只分析目标；1..5 = 额外对比最近 N 条已完成的快充（DC）会话（`charges.fast_charger_present = true` 或 `MAX(charger_power) >= 20`）。越界返回 `"❌ ..."`。
 - 查询：
   1. 会话元信息：`charging_processes`（start/end、start/end SOC、charge_energy_added、duration_min、location 名称 via geofence/address）。
-  2. 采样：`SELECT date, battery_level, charger_power, charger_voltage, charger_current, charger_phase, fast_charger_present, charge_energy_added FROM charges WHERE charging_process_id = %s ORDER BY date`；应用 `LIMIT_CURVE_ROWS`。
+  2. 采样：`SELECT date, battery_level, charger_power, charger_voltage, charger_actual_current AS charger_current, fast_charger_present, charge_energy_added FROM charges WHERE charging_process_id = %s ORDER BY date`；应用 `LIMIT_CURVE_ROWS`。
   3. 对比会话：先查最近 N 条 DC 会话 id，再对每个 id 拉采样（或一次性 `WHERE charging_process_id = ANY(%s)`）。
 - 计算（纯函数 `_analyze_charging_curve(rows, meta)`）：
   - `is_dc`：任一行 `fast_charger_present=true` 或 `max(charger_power) >= 20`（kW，TeslaMate 单位）。
@@ -443,7 +443,7 @@
 |---|---|
 | `drives` | id, car_id, start_date, end_date, distance, duration_min, speed_max, power_max, power_min, start_ideal_range_km, end_ideal_range_km, outside_temp_avg, start_address_id, end_address_id（+ 现有代码已用的 start/end 关联） |
 | `charging_processes` | id, car_id, start_date, end_date, charge_energy_added, start_battery_level, end_battery_level, duration_min, cost, geofence_id, address_id |
-| `charges`（新） | charging_process_id, date, battery_level, charger_power, charger_voltage, charger_current, charger_phase, fast_charger_present, charge_energy_added |
+| `charges`（新） | charging_process_id, date, battery_level, charger_power, charger_voltage, charger_actual_current, charger_phases, fast_charger_present, charge_energy_added |
 | `positions` | id, date, latitude, longitude, speed, power, elevation, battery_level, ideal_battery_range_km, is_climate_on, inside_temp, outside_temp, tpms_pressure_fl/fr/rl/rr（battery_heater 可选） |
 | `states` | state, start_date, end_date |
 | `addresses` | id, display_name, name, city, state, country, latitude, longitude |

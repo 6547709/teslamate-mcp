@@ -112,6 +112,7 @@ from zoneinfo import ZoneInfo
 import time
 import asyncio
 import threading
+import unicodedata
 import atexit
 
 # -- HTTP client (OPT-13: shared httpx client to amortize TLS handshake) ------
@@ -140,7 +141,7 @@ def _get_http_client(timeout: float = 10.0) -> httpx.AsyncClient:
 # Source of truth for this release. Bump this constant when tagging a new
 # release. Overridable at runtime via env (Docker build-arg) or git describe
 # for development checkouts.
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 
 
 def _detect_version() -> str:
@@ -6786,8 +6787,8 @@ async def _annual_review_data(effective_car_id: int, year: int) -> dict:
     )
     cost_str = f"¥{charge_cost:.2f}" if USE_METRIC_UNITS else f"${charge_cost:.2f}"
     longest_str = _format_distance(ex["longest_drive_km"]) if ex.get("longest_drive_km") is not None else "N/A"
-    cold_str = _format_temp(ex["coldest_drive_c"]) if ex.get("coldest_drive_c") is not None else "N/A"
-    hot_str = _format_temp(ex["hottest_drive_c"]) if ex.get("hottest_drive_c") is not None else "N/A"
+    cold_str = _card_temp(ex["coldest_drive_c"]) if ex.get("coldest_drive_c") is not None else "N/A"
+    hot_str = _card_temp(ex["hottest_drive_c"]) if ex.get("hottest_drive_c") is not None else "N/A"
     share_card = "\n".join([
         f"# 🚗 我的 {year} 年度回顾",
         "",
@@ -7208,8 +7209,8 @@ async def _charging_curve_data(effective_car_id: int, charge_id: int | None,
                 f"""
                 /* v13:curve_samples */
                 SELECT date, battery_level, charger_power, charger_voltage,
-                       charger_current, charger_phase, fast_charger_present,
-                       charge_energy_added
+                       charger_actual_current AS charger_current,
+                       fast_charger_present, charge_energy_added
                 FROM charges
                 WHERE charging_process_id = %s
                 ORDER BY date ASC
@@ -7342,6 +7343,7 @@ def _calc_real_range(rows: list[dict], car_cfg: dict) -> dict:
     avg_wh = round(total_kwh * 1000.0 / total_km, 1) if total_km > 0 and total_kwh > 0 else None
     estimated = round(kwh_cap * 1000.0 / avg_wh, 1) if (avg_wh and kwh_cap > 0) else None
     achievement = round(estimated / rated * 100.0, 1) if (estimated and rated > 0) else None
+    energy_configured = kwh_per_km > 0 and kwh_cap > 0
 
     by_temperature = {}
     for label, b in buckets.items():
@@ -7359,7 +7361,7 @@ def _calc_real_range(rows: list[dict], car_cfg: dict) -> dict:
         "sample_km": round(total_km, 1),
         "excluded_drives": excluded,
         "avg_wh_per_km": avg_wh,
-        "rated_range_km": rated if rated > 0 else None,
+        "rated_range_km": rated if energy_configured and rated > 0 else None,
         "estimated_full_range_km": estimated,
         "achievement_rate_pct": achievement,
         "by_temperature": by_temperature,
@@ -7407,11 +7409,18 @@ async def _real_range_compute(effective_car_id: int, days: int | None) -> str:
         """,
         (effective_car_id, cutoff, end),
     )
-    stats = _calc_real_range(rows, _get_car_config(effective_car_id))
+    cfg = _get_car_config(effective_car_id)
+    stats = _calc_real_range(rows, cfg)
+    configured = float(cfg.get("kwh") or 0) > 0 and float(cfg.get("kwh_per_km") or 0) > 0
     result = {
         "period_days": days,
         **stats,
-        "note": "能耗基于理想续航差值估算，非充电桩实测；样本不足时请扩大 days。",
+        "note": (
+            "能耗基于理想续航差值估算，非充电桩实测；样本不足时请扩大 days。"
+            if configured else
+            "未配置车辆能耗参数（TESLA_CAR_PARAMS 或 TESLA_BATTERY_KWH + "
+            "TESLA_BATTERY_RANGE_KM），无法估算能耗与真实续航。"
+        ),
     }
     return json.dumps(result, ensure_ascii=False, indent=2)
 
@@ -7927,6 +7936,7 @@ async def _records_book_data(effective_car_id: int, year: int | None) -> dict:
         SELECT MAX(elevation) AS max_elevation_m, MIN(elevation) AS min_elevation_m
         FROM positions
         WHERE car_id = %s {elev_cond}
+          AND elevation BETWEEN -500 AND 6000
         """,
         (effective_car_id,) + extra,
     ) or {}
@@ -8727,7 +8737,9 @@ async def _charging_stability_compute(effective_car_id: int, days: int | None) -
                 f"""
                 /* v13:stability_samples */
                 SELECT c.charging_process_id, c.date, c.charger_power,
-                       c.charger_voltage, c.charger_current, c.fast_charger_present
+                       c.charger_voltage,
+                       c.charger_actual_current AS charger_current,
+                       c.fast_charger_present
                 FROM charges c
                 WHERE c.charging_process_id = ANY(%s)
                   AND c.fast_charger_present IS NOT TRUE
@@ -8981,6 +8993,7 @@ async def _route_compare_compute(
           AND d.distance > 0
           AND d.start_address_id IS NOT NULL
           AND d.end_address_id IS NOT NULL
+          AND d.start_address_id <> d.end_address_id
         ORDER BY d.start_date DESC
         {_limit_sql(LIMIT_ROUTE_DRIVES)}
         """,
@@ -9109,8 +9122,19 @@ def _calc_period_deltas(current: dict, previous: dict) -> tuple[dict, list[str]]
         "vampire_events": ("驻车掉电次数", "次", 0),
         "vampire_drain_pct_total": ("驻车掉电累计", "%", 1),
     }
+    nullable_metrics = {"avg_wh_per_km"}
     deltas: dict = {}
     for key in metric_meta:
+        if key in nullable_metrics and (
+            current.get(key) is None or previous.get(key) is None
+        ):
+            deltas[key] = {
+                "current": current.get(key),
+                "previous": previous.get(key),
+                "change_pct": None,
+                "direction": "n/a",
+            }
+            continue
         cur = float(current.get(key) or 0)
         prev = float(previous.get(key) or 0)
         change_pct = round((cur - prev) / prev * 100.0, 1) if prev != 0 else None
@@ -9130,7 +9154,8 @@ def _calc_period_deltas(current: dict, previous: dict) -> tuple[dict, list[str]]
     highlights: list[str] = []
     changed = [
         (key, d) for key, d in deltas.items()
-        if d["direction"] != "flat" and (d["current"] != 0 or d["previous"] != 0)
+        if d["direction"] not in ("flat", "n/a")
+        and (d["current"] != 0 or d["previous"] != 0)
     ]
 
     def _fmt_val(val: float, digits: int) -> str:
@@ -9188,7 +9213,10 @@ def _calc_period_deltas(current: dict, previous: dict) -> tuple[dict, list[str]]
         )
 
     if not highlights:
-        if any(d["current"] != 0 or d["previous"] != 0 for d in deltas.values()):
+        if any(
+            (d["current"] or 0) != 0 or (d["previous"] or 0) != 0
+            for d in deltas.values()
+        ):
             highlights.append("本期与上期数据基本持平。")
         else:
             highlights.append("本期暂无行驶或充电记录。")
@@ -10488,10 +10516,17 @@ def _share_card_content(
         ex = data.get("extremes") or {}
         year = data.get("year")
         title = f"📅 我的 {year} 年度回顾"
+        drive_kwh = s.get("drive_kwh")
+        total_km = s.get("total_km")
+        eff_text = (
+            _format_efficiency(float(drive_kwh), float(total_km))
+            if drive_kwh is not None and total_km and float(total_km) > 0
+            else "N/A"
+        )
         lines = [
-            f"总行驶：{_card_distance(s.get('total_km'))} · {s.get('trips', 0)} 次行程 · "
+            f"总行驶：{_card_distance(total_km)} · {s.get('trips', 0)} 次行程 · "
             f"{s.get('active_days', 0)} 个活跃日",
-            f"平均能耗：{_format_efficiency(float(s.get('drive_kwh') or 0), float(s.get('total_km') or 0))}",
+            f"平均能耗：{eff_text}",
             f"充电：{s.get('charge_sessions', 0)} 次 · {s.get('charge_kwh', 0)} kWh · "
             f"{_card_cost(s.get('charge_cost'))}",
         ]
@@ -10590,8 +10625,39 @@ def _render_share_markdown(card_type: str, data: dict, hide_endpoint: bool) -> s
     return "\n".join(parts)
 
 
+def _display_width(text: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+               for ch in text)
+
+
+def _wrap_svg_line(text: str, max_units: int = 44) -> list[str]:
+    if not text:
+        return [""]
+    lines: list[str] = []
+    current = ""
+    width = 0
+    for ch in text:
+        w = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if current and width + w > max_units:
+            lines.append(current)
+            current = ""
+            width = 0
+        current += ch
+        width += w
+    if current:
+        lines.append(current)
+    return lines or [""]
+
+
 def _render_share_svg(card_type: str, data: dict, hide_endpoint: bool) -> str:
     title, lines = _share_card_content(card_type, data, hide_endpoint)
+    body_lines: list[str] = []
+    for ln in lines:
+        body_lines.extend(_wrap_svg_line(ln, 44))
+    max_body_lines = 13
+    if len(body_lines) > max_body_lines:
+        body_lines = body_lines[:max_body_lines]
+        body_lines[-1] = (body_lines[-1][:-1] + "…") if body_lines[-1] else "…"
     parts = [
         '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="800" '
         'viewBox="0 0 600 800">',
@@ -10602,7 +10668,7 @@ def _render_share_svg(card_type: str, data: dict, hide_endpoint: bool) -> str:
         f'font-size="32" font-weight="700" fill="#f8fafc">{_escape_xml(title)}</text>',
     ]
     y = 160
-    for ln in lines[:10]:
+    for ln in body_lines:
         parts.append(
             f'<text x="48" y="{y}" font-family="Helvetica, Arial, sans-serif" '
             f'font-size="20" fill="#cbd5e1">{_escape_xml(ln)}</text>'
