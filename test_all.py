@@ -60,6 +60,26 @@ _NOW = datetime.now(timezone.utc)
 
 def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
     s = " ".join(sql.lower().split())
+    # ---- v1.3 fixtures keyed by SQL marker comment -------------------------
+    if "/* v13:annual_drives */" in s:
+        return [
+            {"month": "2025-01-01", "trips": 10, "km": 500.0, "duration_min": 600,
+             "active_days": 8, "range_delta": 300.0, "excluded_drives": 0},
+            {"month": "2025-02-01", "trips": 5, "km": 200.0, "duration_min": 240,
+             "active_days": 4, "range_delta": 120.0, "excluded_drives": 1},
+        ]
+    if "/* v13:annual_charging */" in s:
+        return [
+            {"month": "2025-01-01", "sessions": 4, "kwh": 150.0, "cost": 90.0,
+             "avg_start_soc": 30.0, "avg_end_soc": 80.0},
+            {"month": "2025-02-01", "sessions": 2, "kwh": 60.0, "cost": 36.0,
+             "avg_start_soc": 25.0, "avg_end_soc": 85.0},
+        ]
+    if "/* v13:annual_top_dest */" in s:
+        return [{"name": "Office", "visits": 40, "km": 800.0},
+                {"name": "Home", "visits": 35, "km": 600.0}]
+    if "/* v13:annual_prev */" in s:
+        return [{"km": 600.0, "trips": 13, "charge_kwh": 190.0, "charge_cost": 114.0}]
     # ---- monthly_summary (CTE joining drives + charging + vampire) ---------
     # Must be matched BEFORE the generic "lead(ts)" and "from drives" checks
     # because the joined SQL contains both patterns.
@@ -169,6 +189,10 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
 
 def _fake_query_one(sql: str, params: tuple = ()):
     s = " ".join(sql.lower().split())
+    if "/* v13:annual_extremes */" in s:
+        return {"longest_drive_km": 320.0, "fastest_kmh": 165.0,
+                "coldest_drive_c": -5.0, "hottest_drive_c": 38.0,
+                "earliest_dep_min": 372, "latest_dep_min": 1428}
     # health check
     if "select 1 as ok" in s:
         return {"ok": 1, "ts": _NOW, "db": "teslamate"}
@@ -1094,6 +1118,26 @@ def test_v13_features():
           _y0.isoformat() == "2024-12-31T16:00:00+00:00", f"got {_y0.isoformat()}")
     check("v1.3 _year_bounds_tz 2025 is 365 days",
           (_y1 - _y0) == timedelta(days=365), f"got {_y1 - _y0}")
+
+    # ---- Task 3: tesla_annual_review ----
+    import json as _json
+    _ar = _json.loads(asyncio.run(tesla.tesla_annual_review(year=2025)))
+    check("v1.3 annual_review summary totals",
+          _ar["year"] == 2025
+          and _ar["summary"]["total_km"] == 700.0
+          and _ar["summary"]["trips"] == 15
+          and _ar["summary"]["excluded_drives"] == 1,
+          str(_ar.get("summary")))
+    check("v1.3 annual_review monthly has 12 entries",
+          len(_ar["monthly"]) == 12 and _ar["monthly"][0]["km"] == 500.0,
+          f"len={len(_ar.get('monthly', []))}")
+    check("v1.3 annual_review share card markdown",
+          "#" in _ar.get("share_card_markdown", "")
+          and "2025" in _ar.get("share_card_markdown", ""))
+    check("v1.3 annual_review invalid year -> error",
+          asyncio.run(tesla.tesla_annual_review(year=1999)).startswith("❌"))
+    check("v1.3 annual_review uses USER_TZ year bounds",
+          "_year_bounds_tz" in inspect.getsource(tesla._annual_review_compute))
 
 
 def main():

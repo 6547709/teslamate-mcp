@@ -6500,6 +6500,293 @@ async def _longest_single_charge_compute(effective_car_id):
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 
+# -- v1.3 Insight Tools ---------------------------------------------------------
+
+
+def _pct_change(current: float, previous: float | None) -> float | None:
+    """Percentage change from previous to current; None when previous is 0/None."""
+    if previous is None or previous == 0:
+        return None
+    return round((current - previous) / previous * 100.0, 1)
+
+
+@mcp.tool()
+async def tesla_annual_review(year: int | None = None, car_id: int | None = None) -> str:
+    """Annual driving wrap-up with totals, monthly trend, records and comparison.
+
+    JSON numeric fields are canonical metric (km, kWh, Wh/km, °C, RMB).
+    share_card_markdown honors USE_METRIC_UNITS.
+
+    Args:
+        year: Calendar year in USER_TZ (default: current year, marked in_progress)
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info(f"[TOOL] tesla_annual_review called with year={year}")
+    effective_car_id = _effective_car_id(car_id)
+    now_year = _utcnow().astimezone(USER_TZ).year
+    target_year = now_year if year is None else year
+    if not isinstance(target_year, int) or target_year < 2000 or target_year > 2100:
+        return "❌ year must be between 2000 and 2100"
+    ttl = 300 if target_year == now_year else 86400
+    return await _cached_result(
+        _vkey("annual_review", effective_car_id, target_year),
+        ttl=ttl,
+        fn=lambda: _annual_review_compute(effective_car_id, target_year),
+    )
+
+
+async def _annual_review_compute(effective_car_id: int, year: int) -> str:
+    start, end = _year_bounds_tz(year)
+    start_iso, end_iso = start.isoformat(), end.isoformat()
+    now_year = _utcnow().astimezone(USER_TZ).year
+    in_progress = year == now_year
+    kwh_per_km = _get_car_config(effective_car_id)["kwh_per_km"]
+
+    drive_rows = await _query_async(
+        """
+        /* v13:annual_drives */
+        SELECT date_trunc('month', (d.start_date AT TIME ZONE 'UTC') AT TIME ZONE %s) AS month,
+               COUNT(*) AS trips,
+               COALESCE(SUM(d.distance), 0) AS km,
+               COALESCE(SUM(d.duration_min), 0) AS duration_min,
+               COUNT(DISTINCT ((d.start_date AT TIME ZONE 'UTC') AT TIME ZONE %s)::date) AS active_days,
+               COALESCE(SUM(CASE WHEN d.start_ideal_range_km IS NOT NULL
+                                  AND d.end_ideal_range_km IS NOT NULL
+                                 THEN d.start_ideal_range_km - d.end_ideal_range_km
+                                 ELSE 0 END), 0) AS range_delta,
+               COUNT(*) FILTER (WHERE d.start_ideal_range_km IS NULL
+                                   OR d.end_ideal_range_km IS NULL) AS excluded_drives
+        FROM drives d
+        WHERE d.car_id = %s AND d.start_date >= %s AND d.start_date < %s
+        GROUP BY 1
+        ORDER BY 1
+        """,
+        (TIMEZONE, TIMEZONE, effective_car_id, start_iso, end_iso),
+    )
+    charge_rows = await _query_async(
+        """
+        /* v13:annual_charging */
+        SELECT date_trunc('month', (cp.start_date AT TIME ZONE 'UTC') AT TIME ZONE %s) AS month,
+               COUNT(*) AS sessions,
+               COALESCE(SUM(cp.charge_energy_added), 0) AS kwh,
+               COALESCE(SUM(cp.cost), 0) AS cost,
+               COALESCE(AVG(cp.start_battery_level), 0) AS avg_start_soc,
+               COALESCE(AVG(cp.end_battery_level), 0) AS avg_end_soc
+        FROM charging_processes cp
+        WHERE cp.car_id = %s AND cp.end_date IS NOT NULL
+          AND cp.start_date >= %s AND cp.start_date < %s
+        GROUP BY 1
+        ORDER BY 1
+        """,
+        (TIMEZONE, effective_car_id, start_iso, end_iso),
+    )
+    top_dest_rows = await _query_async(
+        """
+        /* v13:annual_top_dest */
+        SELECT COALESCE(a.display_name, 'Unknown') AS name,
+               COUNT(*) AS visits,
+               COALESCE(SUM(d.distance), 0) AS km
+        FROM drives d
+        JOIN addresses a ON a.id = d.end_address_id
+        WHERE d.car_id = %s AND d.start_date >= %s AND d.start_date < %s
+        GROUP BY 1
+        ORDER BY visits DESC
+        LIMIT 5
+        """,
+        (effective_car_id, start_iso, end_iso),
+    )
+    extremes = await _query_one_async(
+        """
+        /* v13:annual_extremes */
+        WITH y AS (
+            SELECT d.distance, d.speed_max, d.outside_temp_avg,
+                   EXTRACT(HOUR FROM (d.start_date AT TIME ZONE 'UTC') AT TIME ZONE %s)::int * 60
+                 + EXTRACT(MINUTE FROM (d.start_date AT TIME ZONE 'UTC') AT TIME ZONE %s)::int AS dep_min
+            FROM drives d
+            WHERE d.car_id = %s AND d.start_date >= %s AND d.start_date < %s
+        )
+        SELECT MAX(distance) AS longest_drive_km,
+               MAX(speed_max) AS fastest_kmh,
+               MIN(outside_temp_avg) FILTER (WHERE distance > 0) AS coldest_drive_c,
+               MAX(outside_temp_avg) FILTER (WHERE distance > 0) AS hottest_drive_c,
+               MIN(dep_min) AS earliest_dep_min,
+               MAX(dep_min) AS latest_dep_min
+        FROM y
+        """,
+        (TIMEZONE, TIMEZONE, effective_car_id, start_iso, end_iso),
+    )
+    prev_start = datetime(year - 1, 1, 1, tzinfo=USER_TZ).astimezone(timezone.utc).isoformat()
+    prev_end = datetime(year, 1, 1, tzinfo=USER_TZ).astimezone(timezone.utc).isoformat()
+    prev = await _query_one_async(
+        """
+        /* v13:annual_prev */
+        SELECT
+            (SELECT COALESCE(SUM(distance), 0) FROM drives
+             WHERE car_id = %s AND start_date >= %s AND start_date < %s) AS km,
+            (SELECT COUNT(*) FROM drives
+             WHERE car_id = %s AND start_date >= %s AND start_date < %s) AS trips,
+            (SELECT COALESCE(SUM(charge_energy_added), 0) FROM charging_processes
+             WHERE car_id = %s AND end_date IS NOT NULL AND start_date >= %s AND start_date < %s) AS charge_kwh,
+            (SELECT COALESCE(SUM(cost), 0) FROM charging_processes
+             WHERE car_id = %s AND end_date IS NOT NULL AND start_date >= %s AND start_date < %s) AS charge_cost
+        """,
+        (effective_car_id, prev_start, prev_end,
+         effective_car_id, prev_start, prev_end,
+         effective_car_id, prev_start, prev_end,
+         effective_car_id, prev_start, prev_end),
+    )
+
+    monthly = {
+        m: {"month": m, "km": 0.0, "trips": 0, "drive_kwh": 0.0,
+            "charge_kwh": 0.0, "cost": 0.0, "duration_min": 0, "active_days": 0}
+        for m in range(1, 13)
+    }
+
+    def _month_num(raw) -> int:
+        return int(str(raw)[5:7])
+
+    total_km = 0.0
+    total_min = 0
+    total_trips = 0
+    total_active_days = 0
+    total_drive_kwh = 0.0
+    excluded_drives = 0
+    for r in drive_rows:
+        m = _month_num(r.get("month"))
+        km = float(r.get("km") or 0)
+        range_delta = float(r.get("range_delta") or 0)
+        kwh = range_delta * kwh_per_km
+        monthly[m]["km"] += km
+        monthly[m]["trips"] += int(r.get("trips") or 0)
+        monthly[m]["drive_kwh"] += kwh
+        monthly[m]["duration_min"] += int(r.get("duration_min") or 0)
+        monthly[m]["active_days"] += int(r.get("active_days") or 0)
+        total_km += km
+        total_min += int(r.get("duration_min") or 0)
+        total_trips += int(r.get("trips") or 0)
+        total_active_days += int(r.get("active_days") or 0)
+        total_drive_kwh += kwh
+        excluded_drives += int(r.get("excluded_drives") or 0)
+
+    charge_sessions = 0
+    charge_kwh = 0.0
+    charge_cost = 0.0
+    soc_weighted_start = 0.0
+    soc_weighted_end = 0.0
+    for r in charge_rows:
+        m = _month_num(r.get("month"))
+        sessions = int(r.get("sessions") or 0)
+        kwh = float(r.get("kwh") or 0)
+        cost = float(r.get("cost") or 0)
+        monthly[m]["charge_kwh"] += kwh
+        monthly[m]["cost"] += cost
+        charge_sessions += sessions
+        charge_kwh += kwh
+        charge_cost += cost
+        soc_weighted_start += float(r.get("avg_start_soc") or 0) * sessions
+        soc_weighted_end += float(r.get("avg_end_soc") or 0) * sessions
+
+    if total_km == 0 and charge_sessions == 0:
+        return json.dumps({
+            "year": year,
+            "in_progress": in_progress,
+            "note": f"No driving or charging data recorded in {year}.",
+        }, ensure_ascii=False, indent=2)
+
+    monthly_out = []
+    for m in range(1, 13):
+        entry = monthly[m]
+        monthly_out.append({
+            "month": m,
+            "km": round(entry["km"], 1),
+            "trips": entry["trips"],
+            "drive_kwh": round(entry["drive_kwh"], 1),
+            "charge_kwh": round(entry["charge_kwh"], 1),
+            "cost": round(entry["cost"], 2),
+            "duration_min": entry["duration_min"],
+            "active_days": entry["active_days"],
+        })
+
+    ex = extremes or {}
+
+    def _fmt_hhmm(minutes):
+        if minutes is None:
+            return None
+        m = int(minutes) % 1440
+        return f"{m // 60:02d}:{m % 60:02d}"
+
+    avg_wh = round(total_drive_kwh * 1000.0 / total_km, 1) if total_km > 0 else None
+    cost_per_km = round(charge_cost / total_km, 3) if total_km > 0 else None
+
+    summary = {
+        "total_km": round(total_km, 1),
+        "trips": total_trips,
+        "driving_hours": round(total_min / 60.0, 1),
+        "active_days": total_active_days,
+        "avg_wh_per_km": avg_wh,
+        "drive_kwh": round(total_drive_kwh, 1),
+        "excluded_drives": excluded_drives,
+        "charge_sessions": charge_sessions,
+        "charge_kwh": round(charge_kwh, 1),
+        "charge_cost": round(charge_cost, 2),
+        "cost_per_km": cost_per_km,
+        "avg_charge_start_soc": round(soc_weighted_start / charge_sessions, 1) if charge_sessions else None,
+        "avg_charge_end_soc": round(soc_weighted_end / charge_sessions, 1) if charge_sessions else None,
+    }
+    extremes_out = {
+        "longest_drive_km": round(ex["longest_drive_km"], 1) if ex.get("longest_drive_km") is not None else None,
+        "fastest_kmh": round(ex["fastest_kmh"], 1) if ex.get("fastest_kmh") is not None else None,
+        "coldest_drive_c": round(ex["coldest_drive_c"], 1) if ex.get("coldest_drive_c") is not None else None,
+        "hottest_drive_c": round(ex["hottest_drive_c"], 1) if ex.get("hottest_drive_c") is not None else None,
+        "earliest_departure": _fmt_hhmm(ex.get("earliest_dep_min")),
+        "latest_departure": _fmt_hhmm(ex.get("latest_dep_min")),
+    }
+    prev = prev or {}
+    comparison = {
+        "km_change_pct": _pct_change(total_km, prev.get("km")),
+        "trips_change_pct": _pct_change(total_trips, prev.get("trips")),
+        "charge_kwh_change_pct": _pct_change(charge_kwh, prev.get("charge_kwh")),
+        "charge_cost_change_pct": _pct_change(charge_cost, prev.get("charge_cost")),
+        "previous_km": round(float(prev.get("km") or 0), 1),
+        "previous_charge_cost": round(float(prev.get("charge_cost") or 0), 2),
+    }
+    top_destinations = [
+        {"name": r.get("name") or "Unknown", "visits": int(r.get("visits") or 0),
+         "km": round(float(r.get("km") or 0), 1)}
+        for r in top_dest_rows
+    ]
+
+    distance_str = _format_distance(total_km)
+    eff_str = _format_efficiency(total_drive_kwh, total_km) if total_km > 0 else "N/A"
+    cost_str = f"¥{charge_cost:.2f}" if USE_METRIC_UNITS else f"${charge_cost:.2f}"
+    longest_str = _format_distance(ex["longest_drive_km"]) if ex.get("longest_drive_km") is not None else "N/A"
+    cold_str = _format_temp(ex["coldest_drive_c"]) if ex.get("coldest_drive_c") is not None else "N/A"
+    hot_str = _format_temp(ex["hottest_drive_c"]) if ex.get("hottest_drive_c") is not None else "N/A"
+    share_card = "\n".join([
+        f"# 🚗 我的 {year} 年度回顾",
+        "",
+        f"- 总行驶：{distance_str} · {total_trips} 次行程 · {total_active_days} 个活跃日",
+        f"- 平均能耗：{eff_str}",
+        f"- 充电：{charge_sessions} 次 · {charge_kwh:.1f} kWh · {cost_str}",
+        f"- 单次最远：{longest_str}",
+        f"- 最冷 / 最热出行：{cold_str} / {hot_str}",
+        "",
+        "*Generated by TeslaMate MCP*",
+    ])
+
+    result = {
+        "year": year,
+        "in_progress": in_progress,
+        "summary": summary,
+        "monthly": monthly_out,
+        "top_destinations": top_destinations,
+        "extremes": extremes_out,
+        "comparison_prev_year": comparison,
+        "share_card_markdown": share_card,
+    }
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
 # -- Entry point ---------------------------------------------------------------
 
 if __name__ == "__main__":
