@@ -17,6 +17,8 @@
 > **v1.3.2 补丁（2026-12-19）**：充电曲线过滤不合理电压占位值与 0A 电流（返回 `null`），稳定性无可用交流样本时补充说明。
 >
 > **v1.3.3 补丁（2026-12-19）**：微行程（<0.1 km）不再显示离谱能耗估算。
+>
+> **v1.3.4 补丁（2026-12-19）**：修复 `tesla_monthly_summary` 月度汇总 SQL 模板未展开导致的参数格式化报错；`tesla_savings` 本月统计改用 `TIMEZONE` 本地月边界；`get_charging_vintage_data` 指定 `charge_id` 时正确返回会话 ID。
 
 ### 🆕 新增 19 个工具
 
@@ -41,7 +43,7 @@
 ### 🔄 部署
 
 ```bash
-docker pull ghcr.io/6547709/teslamate-mcp:1.3.3   # 或 :latest
+docker pull ghcr.io/6547709/teslamate-mcp:1.3.4   # 或 :latest
 ```
 
 ---

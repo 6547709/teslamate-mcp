@@ -141,7 +141,7 @@ def _get_http_client(timeout: float = 10.0) -> httpx.AsyncClient:
 # Source of truth for this release. Bump this constant when tagging a new
 # release. Overridable at runtime via env (Docker build-arg) or git describe
 # for development checkouts.
-__version__ = "1.3.3"
+__version__ = "1.3.4"
 
 
 def _detect_version() -> str:
@@ -3486,22 +3486,29 @@ async def tesla_savings(
 
 async def _savings_compute(effective_car_id: int, _gas: float, _mpg: int,
                             gas_price: float | None, mpg_equivalent: int | None) -> str:
+    # REGRESSION-v1.3.4: scope "this month" to USER_TZ local calendar month
+    # (half-open UTC interval), not the PostgreSQL session timezone.
+    month_start_local = datetime.now(USER_TZ).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    next_month_local = (month_start_local.replace(day=28) + timedelta(days=4)).replace(day=1)
+    month_start_utc = month_start_local.astimezone(timezone.utc).isoformat()
+    next_month_utc = next_month_local.astimezone(timezone.utc).isoformat()
+
     # PERF: 4 queries → 2 queries via FILTER (WHERE) aggregate condition.
     # Lifetime + this-month from drives in one scan; same for charging_processes.
     drive_row = await _query_one_async("""
         SELECT
             COALESCE(SUM(distance), 0)                                                                  AS lifetime_km,
-            COALESCE(SUM(distance) FILTER (WHERE date_trunc('month', start_date) = date_trunc('month', NOW())), 0) AS monthly_km
+            COALESCE(SUM(distance) FILTER (WHERE start_date >= %s AND start_date < %s), 0)              AS monthly_km
         FROM drives
         WHERE car_id = %s AND distance > 0
-    """, (effective_car_id,))
+    """, (month_start_utc, next_month_utc, effective_car_id))
     charge_row = await _query_one_async("""
         SELECT
             COALESCE(SUM(charge_energy_added), 0)                                                                          AS lifetime_kwh,
-            COALESCE(SUM(charge_energy_added) FILTER (WHERE date_trunc('month', start_date) = date_trunc('month', NOW())), 0) AS monthly_kwh
+            COALESCE(SUM(charge_energy_added) FILTER (WHERE start_date >= %s AND start_date < %s), 0)                      AS monthly_kwh
         FROM charging_processes
         WHERE car_id = %s AND end_date IS NOT NULL
-    """, (effective_car_id,))
+    """, (month_start_utc, next_month_utc, effective_car_id))
 
     drive_row = drive_row or {}
     charge_row = charge_row or {}
@@ -3509,13 +3516,6 @@ async def _savings_compute(effective_car_id: int, _gas: float, _mpg: int,
     monthly_drive   = {"total_km":  drive_row.get("monthly_km")   or 0}
     lifetime_charge = {"total_kwh": charge_row.get("lifetime_kwh") or 0}
     monthly_charge  = {"total_kwh": charge_row.get("monthly_kwh")  or 0}
-
-    # REGRESSION-v1.2.4: month-start UTC boundary so the monthly fallback
-    # estimate queries drives within this month only — previously the SQL had
-    # no `start_date` predicate, so "this month estimated kWh" was actually
-    # "lifetime estimated kWh", masking the real per-month figure.
-    month_start_local = datetime.now(USER_TZ).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    month_start_utc = month_start_local.astimezone(timezone.utc).isoformat()
 
     # OPT-1: _merge is now async — uses _query_one_async so the fallback
     # SQL does NOT block the event loop on the rare path where a car has
@@ -4857,7 +4857,7 @@ async def tesla_monthly_summary(months: int = 6, car_id: int | None = None) -> s
     kwh_per_km = car_cfg["kwh_per_km"]
     pct_to_kwh = car_cfg["kwh"] / 100.0  # 1% battery -> kWh (vampire column)
     rows = await _query_async(
-        """
+        f"""
         WITH drives_m AS (
             SELECT date_trunc('month', start_date AT TIME ZONE 'UTC' AT TIME ZONE %s) AS month,
                    COUNT(id) AS trips,
@@ -5775,7 +5775,7 @@ async def _charging_vintage_compute(effective_car_id, charge_id):
     if charge_id is not None:
         row = await _query_one_async(
             """
-            SELECT cp.start_date, cp.end_date, cp.duration_min,
+            SELECT cp.id, cp.start_date, cp.end_date, cp.duration_min,
                    cp.start_battery_level, cp.end_battery_level,
                    cp.charge_energy_added,
                    cp.cost,

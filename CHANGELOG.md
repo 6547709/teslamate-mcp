@@ -9,6 +9,30 @@
 
 All notable changes are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.4] - 2026-12-19
+
+### 中文
+
+全量 57 工具真实数据库复测后的补丁版本 —— **0 项数据库改动**。
+
+#### 🐛 修复
+
+- `tesla_monthly_summary`：月度汇总 SQL 中的停车耗电 CTE 模板占位符未通过 f-string 展开，导致真实数据库报 `not all arguments converted during string formatting`；现已正确展开并绑定全部 16 个参数
+- `tesla_savings`：「本月」里程/充电量统计改用 `TIMEZONE`（默认 `Asia/Shanghai`）本地自然月边界，不再依赖 PostgreSQL 会话时区，避免月初数据与年度回顾不一致
+- `get_charging_vintage_data`：指定 `charge_id` 查询时补上 `cp.id` 字段，返回正确的 `charge_id` 而非 `null`
+- 回归测试增至 **372 项，全部通过**
+
+### English
+
+Patch release after re-testing all 57 tools against a real database — **0 database changes**.
+
+#### 🐛 Fixes
+
+- `tesla_monthly_summary`: the vampire-drain CTE placeholders in its monthly summary SQL were not expanded via f-string, causing `not all arguments converted during string formatting` on a real database; now expanded with all 16 parameters bound correctly
+- `tesla_savings`: "this month" distance/charging aggregates now use the `TIMEZONE` (default `Asia/Shanghai`) local calendar-month boundaries instead of relying on the PostgreSQL session timezone, matching other monthly reports at month edges
+- `get_charging_vintage_data`: the explicit `charge_id` query now selects `cp.id`, returning the requested session ID instead of `null`
+- Regression tests now at **372 checks passing**
+
 ## [1.3.3] - 2026-12-19
 
 ### 中文

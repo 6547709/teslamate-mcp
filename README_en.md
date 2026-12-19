@@ -17,6 +17,8 @@ A Model Context Protocol (MCP) server providing Tesla vehicle analytics through 
 > **v1.3.2 patch (2026-12-19)**: charging curve ignores placeholder voltage and zero current (reports `null` instead), and stability now explains when no analyzable AC sessions exist.
 >
 > **v1.3.3 patch (2026-12-19)**: micro drives under 0.1 km no longer show absurd energy estimates.
+>
+> **v1.3.4 patch (2026-12-19)**: fixed `tesla_monthly_summary` failing with a parameter-formatting error because its vampire CTE template was not expanded; `tesla_savings` now scopes "this month" to the `TIMEZONE` local calendar month; `get_charging_vintage_data` now returns the session ID when an explicit `charge_id` is supplied.
 
 ### 🆕 19 new tools
 
@@ -41,7 +43,7 @@ A Model Context Protocol (MCP) server providing Tesla vehicle analytics through 
 ### 🔄 Deploy
 
 ```bash
-docker pull ghcr.io/6547709/teslamate-mcp:1.3.3   # or :latest
+docker pull ghcr.io/6547709/teslamate-mcp:1.3.4   # or :latest
 ```
 
 ---

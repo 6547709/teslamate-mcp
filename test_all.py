@@ -2493,6 +2493,84 @@ def test_v13_features():
           "4597.6" not in _card_tiny and "能耗：" not in _card_tiny,
           _card_tiny)
 
+    _ms_capture: list[tuple[str, tuple]] = []
+
+    async def _ms_query(sql, params=()):
+        _ms_capture.append((sql, tuple(params)))
+        return [{
+            "month": "2026-12-01", "trips": 3, "total_km": 42.0,
+            "total_min": 60, "drive_kwh": 8.0, "charge_kwh": 9.0,
+            "vampire_kwh": 0.5, "total_cost": 6.0,
+        }]
+
+    _saved_qa = tesla._query_async
+    try:
+        tesla._query_async = _ms_query
+        _ms_out = asyncio.run(tesla.tesla_monthly_summary(months=3, car_id=1))
+    finally:
+        tesla._query_async = _saved_qa
+    _ms_sql, _ms_params = _ms_capture[0] if _ms_capture else ("", ())
+    check("v1.3 review monthly_summary expands vampire CTEs and binds all params",
+          bool(_ms_capture)
+          and "{_VAMPIRE" not in _ms_sql
+          and _ms_sql.count("%s") == len(_ms_params) == 16
+          and "2026-12" in _ms_out,
+          f"placeholders={_ms_sql.count('%s')} params={len(_ms_params)} "
+          f"literal={'{_VAMPIRE' in _ms_sql} out={_ms_out[:80]}")
+
+    _sv_capture: list[tuple[str, tuple]] = []
+
+    async def _sv_query_one(sql, params=()):
+        _sv_capture.append((sql, tuple(params)))
+        if "charging_processes" in sql:
+            return {"lifetime_kwh": 200.0, "monthly_kwh": 20.0}
+        return {"lifetime_km": 1000.0, "monthly_km": 100.0}
+
+    _saved_q1 = tesla._query_one_async
+    try:
+        tesla._query_one_async = _sv_query_one
+        _sv_out = asyncio.run(tesla._savings_compute(1, 3.0, 30, None, None))
+    finally:
+        tesla._query_one_async = _saved_q1
+    _sv_now = datetime.now(tesla.USER_TZ)
+    _sv_m0 = _sv_now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    _sv_m1 = (_sv_m0.replace(day=28) + timedelta(days=4)).replace(day=1)
+    _sv_utc0 = _sv_m0.astimezone(timezone.utc).isoformat()
+    _sv_utc1 = _sv_m1.astimezone(timezone.utc).isoformat()
+    check("v1.3 review savings uses USER_TZ local month bounds",
+          len(_sv_capture) == 2
+          and all("now()" not in s.lower()
+                  and "start_date >= %s and start_date < %s" in " ".join(s.lower().split())
+                  and _sv_utc0 in p and _sv_utc1 in p
+                  for s, p in _sv_capture)
+          and "This Month:** 100.0 km" in _sv_out,
+          str([(s[:80], p) for s, p in _sv_capture]))
+
+    _vin_sql: list[str] = []
+
+    async def _vin_query_one(sql, params=()):
+        _vin_sql.append(sql)
+        return {
+            "id": 2307, "start_date": _NOW, "end_date": _NOW,
+            "duration_min": 45, "start_battery_level": 41,
+            "end_battery_level": 90, "charge_energy_added": 34.9,
+            "cost": None, "location": "Home", "outside_temp_avg": -2.0,
+        }
+
+    _saved_q1 = tesla._query_one_async
+    try:
+        tesla._query_one_async = _vin_query_one
+        _vin_out = _json.loads(
+            asyncio.run(tesla._charging_vintage_compute(1, 2307)))
+    finally:
+        tesla._query_one_async = _saved_q1
+    check("v1.3 review vintage specific charge_id selects and returns cp.id",
+          bool(_vin_sql)
+          and "select cp.id" in " ".join(_vin_sql[0].lower().split())
+          and _vin_out.get("charge_id") == 2307,
+          f"sql_sel_id={'select cp.id' in (' '.join(_vin_sql[0].lower().split()) if _vin_sql else '')} "
+          f"out={_vin_out.get('charge_id')}")
+
 
 def main():
     test_unit()
