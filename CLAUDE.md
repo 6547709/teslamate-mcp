@@ -11,7 +11,7 @@ Default transport is **stdio**; set `MCP_TRANSPORT=streamable-http` for the Dock
 ## Build & run
 
 ```bash
-# Editable install (hatchling backend, requires Python ≥3.10)
+# Editable install (hatchling backend, requires Python ≥3.11)
 cd teslamate-mcp
 pip install -e .
 

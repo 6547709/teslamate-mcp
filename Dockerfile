@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM python:3.13-slim
 
 ARG VERSION=dev
 ENV VERSION=${VERSION}
@@ -8,7 +8,7 @@ ENV PYTHONIOENCODING=utf-8
 WORKDIR /app
 
 COPY pyproject.toml README.md ./
-RUN pip install --no-cache-dir -e .
+RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -e .
 
 COPY tesla.py ./
 

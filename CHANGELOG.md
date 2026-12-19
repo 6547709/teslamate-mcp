@@ -49,6 +49,7 @@ All notable changes are documented in this file. The format follows [Keep a Chan
 - 新增 `TESLA_LIMIT_*` 行上限与 `TESLA_ALERT_*` / `TESLA_SLEEP_GOOD_RATIO` 阈值环境变量（见 README）
 - `tesla_drives` 输出增加 `#drive_id`，`tesla_charges` 输出增加 `#session_id`，便于配合详情工具
 - 修复 `calculate_eco_savings_vs_icev` 未传递 `icev_mpg`/`gas_price`/`electricity_price` 到计算函数与缓存键的问题
+- 基础环境与依赖升级：Docker 基础镜像 `python:3.11-slim` → `python:3.13-slim` 并升级 pip；依赖下限提升至 `fastmcp>=4.2.10`、`httpx>=0.29.0`、`psycopg2-binary>=2.9.13`、`cryptography>=51.0.1`；Python 最低版本 3.11；GitHub Actions 升级至最新主版本
 - 文档、测试基线修复与新增 v1.3 回归测试（全量通过）
 
 ### English
@@ -89,6 +90,7 @@ A Mytess iOS client-inspired feature release — **0 database changes**, all rea
 - New `TESLA_LIMIT_*` row caps and `TESLA_ALERT_*` / `TESLA_SLEEP_GOOD_RATIO` thresholds (see README)
 - `tesla_drives` output now includes `#drive_id`; `tesla_charges` includes `#session_id` for detail tools
 - Fixed `calculate_eco_savings_vs_icev` not forwarding `icev_mpg`/`gas_price`/`electricity_price` to the compute function and cache key
+- Base environment & dependency upgrades: Docker base image `python:3.11-slim` → `python:3.13-slim` with pip upgrade; dependency floors raised to `fastmcp>=4.2.10`, `httpx>=0.29.0`, `psycopg2-binary>=2.9.13`, `cryptography>=51.0.1`; minimum Python 3.11; GitHub Actions upgraded to latest major versions
 - Docs updates, baseline test fixes and new v1.3 regression tests (full suite passing)
 
 ## [1.2.5] - 2026-08-04
