@@ -10023,6 +10023,210 @@ async def _charging_cost_report_compute(
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 
+# -- v1.3 Trip Stitch ----------------------------------------------------------
+
+
+def _stitch_trips(
+    drives: list[dict],
+    max_stop_min: int,
+    min_distance_km: float,
+    kwh_per_km: float,
+) -> list[dict]:
+    """Merge consecutive drives separated by short stops into multi-leg trips."""
+    parsed = []
+    for r in drives or []:
+        st = _coerce_dt(r.get("start_date"))
+        en = _coerce_dt(r.get("end_date"))
+        if st is None or en is None:
+            continue
+        parsed.append((st, en, r))
+    parsed.sort(key=lambda x: x[0])
+
+    groups: list[list] = []
+    for st, en, r in parsed:
+        if groups:
+            prev_st, prev_en, prev_r = groups[-1][-1]
+            gap = (st - prev_en).total_seconds() / 60.0
+            if 0 <= gap <= max_stop_min:
+                groups[-1].append((st, en, r))
+                continue
+        groups.append([(st, en, r)])
+
+    trips = []
+    for group in groups:
+        first_st = group[0][0]
+        last_en = group[-1][1]
+        total_distance = 0.0
+        total_duration = 0.0
+        total_kwh = 0.0
+        excluded = 0
+        temps = []
+        waypoints = []
+        stops = []
+        for idx, (st, en, r) in enumerate(group):
+            total_distance += float(r.get("distance") or 0)
+            dur = r.get("duration_min")
+            if dur is not None:
+                total_duration += float(dur)
+            else:
+                total_duration += (en - st).total_seconds() / 60.0
+            energy = _drive_kwh(r, kwh_per_km)
+            if energy is None:
+                excluded += 1
+            else:
+                total_kwh += energy
+            temp = r.get("outside_temp_avg")
+            if temp is not None:
+                temps.append(float(temp))
+            waypoints.append({
+                "from": r.get("start_location") or "Unknown",
+                "to": r.get("end_location") or "Unknown",
+            })
+            if idx > 0:
+                prev_st, prev_en, prev_r = group[idx - 1]
+                stay_min = (st - prev_en).total_seconds() / 60.0
+                stops.append({
+                    "location": prev_r.get("end_location") or "Unknown",
+                    "arrived": _format_dt(prev_en),
+                    "departed": _format_dt(st),
+                    "stay_min": round(stay_min, 1),
+                })
+
+        valid_energy_rows = len(group) - excluded
+        estimated_kwh = round(total_kwh, 2) if valid_energy_rows > 0 else None
+        avg_wh = (
+            round(estimated_kwh / total_distance * 1000.0, 1)
+            if estimated_kwh is not None and total_distance > 0 else None
+        )
+        total_distance_km = round(total_distance, 1)
+        if total_distance_km < min_distance_km:
+            continue
+        trips.append((
+            first_st,
+            {
+                "start_time": _format_dt(first_st),
+                "end_time": _format_dt(last_en),
+                "drive_count": len(group),
+                "stop_count": len(group) - 1,
+                "total_distance_km": total_distance_km,
+                "total_duration_min": round(total_duration, 1),
+                "total_elapsed_min": round(
+                    (last_en - first_st).total_seconds() / 60.0, 1),
+                "estimated_kwh": estimated_kwh,
+                "avg_wh_per_km": avg_wh,
+                "excluded_drives": excluded,
+                "avg_outside_temp_c": (
+                    round(sum(temps) / len(temps), 1) if temps else None),
+                "waypoints": waypoints,
+                "stops": stops,
+                "date": first_st.astimezone(USER_TZ).strftime("%Y-%m-%d"),
+            },
+        ))
+
+    trips.sort(key=lambda x: x[0], reverse=True)
+    return [t for _, t in trips]
+
+
+@mcp.tool()
+async def tesla_trip_stitch(
+    days: int = 30,
+    max_stop_min: int = 120,
+    min_distance_km: float = 0.0,
+    limit: int = 20,
+    car_id: int | None = None,
+) -> str:
+    """Stitch consecutive drives separated by short stops into multi-leg trips.
+
+    Args:
+        days: Look-back window in days (default: 30)
+        max_stop_min: Maximum stop duration to merge drives (1-1440, default: 120)
+        min_distance_km: Minimum total trip distance filter (default: 0)
+        limit: Maximum trips returned (1-100, default: 20)
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info(f"[TOOL] tesla_trip_stitch called: days={days} max_stop_min={max_stop_min}")
+    effective_car_id = _effective_car_id(car_id)
+    if isinstance(max_stop_min, bool) or not isinstance(max_stop_min, int) \
+            or max_stop_min < 1 or max_stop_min > 1440:
+        return "❌ max_stop_min must be between 1 and 1440"
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > 100:
+        return "❌ limit must be between 1 and 100"
+    if isinstance(min_distance_km, bool) \
+            or not isinstance(min_distance_km, (int, float)) \
+            or not math.isfinite(float(min_distance_km)) \
+            or float(min_distance_km) < 0:
+        return "❌ min_distance_km must be >= 0"
+    try:
+        days = _validate_days(days)
+    except ValueError as e:
+        return f"❌ {e}"
+    min_distance_km = float(min_distance_km)
+    return await _cached_result(
+        _vkey("trip_stitch", effective_car_id, days, max_stop_min,
+              min_distance_km, limit),
+        ttl=600,
+        fn=lambda: _trip_stitch_compute(
+            effective_car_id, days, max_stop_min, min_distance_km, limit),
+    )
+
+
+async def _trip_stitch_compute(
+    effective_car_id: int,
+    days: int,
+    max_stop_min: int,
+    min_distance_km: float,
+    limit: int,
+) -> str:
+    kwh_per_km = _get_car_config(effective_car_id)["kwh_per_km"]
+    cutoff = _cutoff_from_days(days).isoformat()
+    end = _utcnow().isoformat()
+    rows = await _query_async(
+        f"""
+        /* v13:trip_stitch_drives */
+        SELECT d.id, d.start_date, d.end_date, d.distance, d.duration_min,
+               sa.display_name AS start_location,
+               ea.display_name AS end_location,
+               d.start_ideal_range_km, d.end_ideal_range_km,
+               d.outside_temp_avg
+        FROM drives d
+        LEFT JOIN addresses sa ON d.start_address_id = sa.id
+        LEFT JOIN addresses ea ON d.end_address_id = ea.id
+        WHERE d.car_id = %s AND d.end_date IS NOT NULL
+          AND d.start_date >= %s AND d.start_date < %s
+        ORDER BY d.start_date ASC
+        {_limit_sql(LIMIT_TRIP_STITCH)}
+        """,
+        (effective_car_id, cutoff, end),
+    )
+    rows = list(rows or [])
+    capped = LIMIT_TRIP_STITCH > 0 and len(rows) >= LIMIT_TRIP_STITCH
+    if not rows:
+        return json.dumps({
+            "period_days": days,
+            "max_stop_min": max_stop_min,
+            "total_trips_found": 0,
+            "returned": 0,
+            "trips": [],
+            "capped": capped,
+            "message": "No completed drives in the selected period.",
+        }, ensure_ascii=False, indent=2)
+
+    trips = _stitch_trips(rows, max_stop_min, min_distance_km, kwh_per_km)
+    total_found = len(trips)
+    returned = trips[:limit]
+    result = {
+        "period_days": days,
+        "max_stop_min": max_stop_min,
+        "total_trips_found": total_found,
+        "returned": len(returned),
+        "trips": returned,
+        "capped": capped,
+    }
+    if total_found == 0:
+        result["message"] = "No trips matched the filter criteria."
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
 # -- Entry point ---------------------------------------------------------------
 
 if __name__ == "__main__":

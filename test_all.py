@@ -265,6 +265,27 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
                  "charge_energy_added": 20.0, "cost": 0.0, "location": "Home"},
             ]
         return []
+    if "/* v13:trip_stitch_drives */" in s:
+        cid = params[0] if params else None
+        if cid == 1:
+            return [
+                {"id": 1, "start_date": "2026-01-01T08:00:00+00:00",
+                 "end_date": "2026-01-01T08:20:00+00:00", "distance": 10.0,
+                 "duration_min": 20, "start_location": "Home",
+                 "end_location": "Office", "start_ideal_range_km": 400.0,
+                 "end_ideal_range_km": 390.0, "outside_temp_avg": 10.0},
+                {"id": 2, "start_date": "2026-01-01T08:50:00+00:00",
+                 "end_date": "2026-01-01T09:10:00+00:00", "distance": 15.0,
+                 "duration_min": 20, "start_location": "Office",
+                 "end_location": "Cafe", "start_ideal_range_km": 390.0,
+                 "end_ideal_range_km": 375.0, "outside_temp_avg": 12.0},
+                {"id": 3, "start_date": "2026-01-01T12:10:00+00:00",
+                 "end_date": "2026-01-01T12:30:00+00:00", "distance": 20.0,
+                 "duration_min": 20, "start_location": "Cafe",
+                 "end_location": "Home", "start_ideal_range_km": 375.0,
+                 "end_ideal_range_km": 360.0, "outside_temp_avg": 14.0},
+            ]
+        return []
     # ---- monthly_summary (CTE joining drives + charging + vampire) ---------
     # Must be matched BEFORE the generic "lead(ts)" and "from drives" checks
     # because the joined SQL contains both patterns.
@@ -2045,6 +2066,65 @@ def test_v13_features():
     check("v1.3 charging_cost_report no sessions -> friendly",
           _cr_empty["summary"]["sessions"] == 0 and bool(_cr_empty.get("message")),
           str(_cr_empty)[:150])
+
+    # ---- Task 20: tesla_trip_stitch ----
+    def _ts_drive(st, en, dist, srange, erange, loc_from="Home", loc_to="Office"):
+        return {"id": 1, "start_date": st, "end_date": en, "distance": dist,
+                "duration_min": 20, "start_location": loc_from,
+                "end_location": loc_to, "start_ideal_range_km": srange,
+                "end_ideal_range_km": erange, "outside_temp_avg": 10.0}
+
+    _ts_drives = [
+        _ts_drive("2026-01-01T08:00:00+00:00", "2026-01-01T08:20:00+00:00",
+                  10.0, 400.0, 390.0),
+        _ts_drive("2026-01-01T08:50:00+00:00", "2026-01-01T09:10:00+00:00",
+                  15.0, 390.0, 375.0, "Office", "Cafe"),
+        _ts_drive("2026-01-01T12:10:00+00:00", "2026-01-01T12:30:00+00:00",
+                  20.0, 375.0, 360.0, "Cafe", "Home"),
+    ]
+    _ts = tesla._stitch_trips(_ts_drives, 120, 0.0, 0.1)
+    check("v1.3 trip_stitch splits into 2 trips", len(_ts) == 2, str(len(_ts)))
+    _ts_merged = next(t for t in _ts if t["drive_count"] == 2)
+    check("v1.3 trip_stitch merged trip fields",
+          _ts_merged["stop_count"] == 1
+          and _ts_merged["stops"][0]["stay_min"] == 30.0
+          and _ts_merged["total_distance_km"] == 25.0
+          and _ts_merged["total_duration_min"] == 40.0
+          and _ts_merged["total_elapsed_min"] == 70.0
+          and _ts_merged["estimated_kwh"] == 2.5
+          and _ts_merged["avg_wh_per_km"] == 100.0
+          and _ts_merged["avg_outside_temp_c"] == 10.0
+          and len(_ts_merged["waypoints"]) == 2
+          and _ts_merged["excluded_drives"] == 0,
+          str(_ts_merged))
+    check("v1.3 trip_stitch sorted newest first",
+          _ts[0]["drive_count"] == 1 and _ts[0]["total_distance_km"] == 20.0)
+    _ts_excl = tesla._stitch_trips(
+        [_ts_drives[0] | {"end_ideal_range_km": None}, _ts_drives[1]],
+        120, 0.0, 0.1)
+    _ts_ex = _ts_excl[0]
+    check("v1.3 trip_stitch missing range -> excluded_drives",
+          _ts_ex["drive_count"] == 2 and _ts_ex["excluded_drives"] == 1
+          and _ts_ex["estimated_kwh"] == 1.5 and _ts_ex["avg_wh_per_km"] == 60.0,
+          str(_ts_ex))
+    _ts_filt = tesla._stitch_trips(_ts_drives, 120, 22.0, 0.1)
+    check("v1.3 trip_stitch min_distance_km filter",
+          len(_ts_filt) == 1 and _ts_filt[0]["drive_count"] == 2,
+          str([t["drive_count"] for t in _ts_filt]))
+    for _bad in ({"max_stop_min": 0}, {"max_stop_min": 1441},
+                 {"limit": 0}, {"limit": 101}, {"min_distance_km": -1}):
+        check(f"v1.3 trip_stitch invalid {_bad} -> error",
+              asyncio.run(tesla.tesla_trip_stitch(**_bad)).startswith("❌"))
+    _ts_tool = _json.loads(asyncio.run(tesla.tesla_trip_stitch(days=30, car_id=1)))
+    check("v1.3 trip_stitch tool JSON",
+          _ts_tool["total_trips_found"] == 2 and _ts_tool["returned"] == 2
+          and len(_ts_tool["trips"]) == 2 and _ts_tool["capped"] is False,
+          str(_ts_tool)[:200])
+    _ts_lim = _json.loads(
+        asyncio.run(tesla.tesla_trip_stitch(days=30, limit=1, car_id=1)))
+    check("v1.3 trip_stitch limit truncates but keeps total",
+          _ts_lim["total_trips_found"] == 2 and _ts_lim["returned"] == 1,
+          str(_ts_lim)[:150])
 
 
 def main():
