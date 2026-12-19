@@ -184,6 +184,29 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
              "charger_power": 2.2, "charger_voltage": 220, "charger_current": 10,
              "fast_charger_present": False},
         ]
+    if "/* v13:route_compare */" in s:
+        return [
+            {"start_address_id": 10, "end_address_id": 20,
+             "start_location": "Home", "end_location": "Office",
+             "start_date": "2025-01-10T08:00:00+00:00", "distance": 50.0,
+             "duration_min": 40, "start_ideal_range_km": 400.0,
+             "end_ideal_range_km": 300.0, "outside_temp_avg": 2.0},
+            {"start_address_id": 10, "end_address_id": 20,
+             "start_location": "Home", "end_location": "Office",
+             "start_date": "2025-01-20T08:00:00+00:00", "distance": 50.0,
+             "duration_min": 40, "start_ideal_range_km": 400.0,
+             "end_ideal_range_km": 300.0, "outside_temp_avg": 2.0},
+            {"start_address_id": 10, "end_address_id": 20,
+             "start_location": "Home", "end_location": "Office",
+             "start_date": "2025-07-10T08:00:00+00:00", "distance": 50.0,
+             "duration_min": 35, "start_ideal_range_km": 400.0,
+             "end_ideal_range_km": 325.0, "outside_temp_avg": 30.0},
+            {"start_address_id": 10, "end_address_id": 20,
+             "start_location": "Home", "end_location": "Office",
+             "start_date": "2025-07-20T08:00:00+00:00", "distance": 50.0,
+             "duration_min": 35, "start_ideal_range_km": 400.0,
+             "end_ideal_range_km": 325.0, "outside_temp_avg": 30.0},
+        ]
     # ---- monthly_summary (CTE joining drives + charging + vampire) ---------
     # Must be matched BEFORE the generic "lead(ts)" and "from drives" checks
     # because the joined SQL contains both patterns.
@@ -1646,6 +1669,47 @@ def test_v13_features():
               and _st_empty["sessions"] == [])
     finally:
         tesla._query, tesla._query_one = _saved_qq, _saved_qq1
+
+    # ---- Task 14: tesla_route_compare ----
+    def _rc_row(dt, end_range, dist=50.0, dur=40, a1=10, a2=20, name="Home", name2="Office"):
+        return {"start_address_id": a1, "end_address_id": a2,
+                "start_location": name, "end_location": name2,
+                "start_date": dt, "distance": dist, "duration_min": dur,
+                "start_ideal_range_km": 400.0, "end_ideal_range_km": end_range,
+                "outside_temp_avg": 10.0}
+
+    _rc_rows = [
+        _rc_row(datetime(2025, 1, 10, tzinfo=timezone.utc), 300.0),
+        _rc_row(datetime(2025, 1, 20, tzinfo=timezone.utc), 300.0),
+        _rc_row(datetime(2025, 7, 10, tzinfo=timezone.utc), 325.0, dur=35),
+        _rc_row(datetime(2025, 7, 20, tzinfo=timezone.utc), 325.0, dur=35),
+        _rc_row(datetime(2025, 1, 25, tzinfo=timezone.utc), None),
+        _rc_row(datetime(2025, 8, 1, tzinfo=timezone.utc), 350.0, a1=30, a2=40, name="A", name2="B"),
+        _rc_row(datetime(2025, 8, 2, tzinfo=timezone.utc), 350.0, a1=30, a2=40, name="A", name2="B"),
+    ]
+    _rc = tesla._calc_route_compare(_rc_rows, 0.1, 3, 10)
+    _r0 = _rc["routes"][0]
+    check("v1.3 route_compare groups routes and ignores NULL range",
+          _r0["trips"] == 5 and _r0["excluded_energy_trips"] == 1
+          and _r0["avg_wh_per_km"] == 175.0 and len(_rc["routes"]) == 1,
+          str({k: _r0.get(k) for k in ("trips", "excluded_energy_trips", "avg_wh_per_km")}))
+    check("v1.3 route_compare seasonal comparison",
+          _r0["by_season"]["winter"]["avg_wh_per_km"] == 200.0
+          and _r0["by_season"]["summer"]["avg_wh_per_km"] == 150.0
+          and _r0["winter_vs_summer_pct"] == 33.3,
+          str(_r0.get("by_season")))
+    _rc_two = tesla._calc_route_compare([
+        _rc_row(datetime(2025, 8, 1, tzinfo=timezone.utc), 350.0, a1=30, a2=40),
+        _rc_row(datetime(2025, 8, 2, tzinfo=timezone.utc), 350.0, a1=30, a2=40),
+    ], 0.1, 3, 10)
+    check("v1.3 route_compare min_trips rejects 2-trip route",
+          _rc_two["routes"] == [])
+    for _kw in ({"min_trips": 1}, {"min_trips": 101}, {"limit": 0}, {"days": 0}):
+        check(f"v1.3 route_compare invalid {_kw} -> error",
+              asyncio.run(tesla.tesla_route_compare(**_kw)).startswith("❌"))
+    _rc_tool = _json.loads(asyncio.run(tesla.tesla_route_compare(min_trips=3)))
+    check("v1.3 route_compare tool returns routes",
+          _rc_tool["route_count"] >= 1 and _rc_tool["routes"][0]["trips"] == 4)
 
 
 def main():

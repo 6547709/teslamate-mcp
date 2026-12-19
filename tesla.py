@@ -8745,6 +8745,208 @@ async def _charging_stability_compute(effective_car_id: int, days: int | None) -
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 
+# -- v1.3 Route Compare --------------------------------------------------------
+
+
+def _season_of_month(month: int) -> str:
+    if month in (12, 1, 2):
+        return "winter"
+    if month in (3, 4, 5):
+        return "spring"
+    if month in (6, 7, 8):
+        return "summer"
+    return "autumn"
+
+
+def _calc_route_compare(
+    rows: list[dict],
+    kwh_per_km: float,
+    min_trips: int,
+    limit: int,
+) -> dict:
+    """Compare repeated point-to-point routes (efficiency, seasonality, drift)."""
+    groups: dict = {}
+    for r in rows or []:
+        a_id, b_id = r.get("start_address_id"), r.get("end_address_id")
+        if a_id is not None or b_id is not None:
+            key = (a_id, b_id)
+        else:
+            key = (r.get("start_location"), r.get("end_location"))
+        groups.setdefault(key, []).append(r)
+
+    routes = []
+    for group_rows in groups.values():
+        if len(group_rows) < min_trips:
+            continue
+        ordered = sorted(
+            group_rows,
+            key=lambda x: _coerce_dt(x.get("start_date")) or datetime.min.replace(tzinfo=timezone.utc),
+        )
+        first = ordered[0]
+        from_name = next((x.get("start_location") for x in ordered if x.get("start_location")), None) or "Unknown"
+        to_name = next((x.get("end_location") for x in ordered if x.get("end_location")), None) or "Unknown"
+
+        distances = [float(x["distance"]) for x in ordered if x.get("distance") is not None]
+        durations = [float(x["duration_min"]) for x in ordered if x.get("duration_min") is not None]
+
+        energy_rows: list[tuple[dict, float]] = []
+        excluded_energy = 0
+        for x in ordered:
+            energy = _drive_kwh(x, kwh_per_km)
+            if energy is None:
+                excluded_energy += 1
+                continue
+            energy_rows.append((x, energy))
+
+        wh_per_km_vals: list[float] = []
+        latest_wh: float | None = None
+        seasons: dict = {s: {"rows": [], "wh": []} for s in ("spring", "summer", "autumn", "winter")}
+        for x, energy in energy_rows:
+            dist = x.get("distance")
+            if not dist or float(dist) <= 0:
+                continue
+            wh = energy / float(dist) * 1000.0
+            wh_per_km_vals.append(wh)
+            latest_wh = wh
+            dt = _coerce_dt(x.get("start_date"))
+            if dt is not None:
+                seasons[_season_of_month(dt.astimezone(USER_TZ).month)]["wh"].append(wh)
+
+        for x in ordered:
+            dt = _coerce_dt(x.get("start_date"))
+            if dt is None:
+                continue
+            season = _season_of_month(dt.astimezone(USER_TZ).month)
+            seasons[season]["rows"].append(x)
+
+        avg_wh = round(sum(wh_per_km_vals) / len(wh_per_km_vals), 1) if wh_per_km_vals else None
+        best_wh = round(min(wh_per_km_vals), 1) if wh_per_km_vals else None
+        worst_wh = round(max(wh_per_km_vals), 1) if wh_per_km_vals else None
+        spread_pct = (
+            round((max(wh_per_km_vals) - min(wh_per_km_vals)) / min(wh_per_km_vals) * 100.0, 1)
+            if wh_per_km_vals and min(wh_per_km_vals) > 0 else None
+        )
+
+        by_season = {}
+        for season, data in seasons.items():
+            s_rows = data["rows"]
+            if not s_rows:
+                continue
+            s_dist = [float(x["distance"]) for x in s_rows if x.get("distance") is not None]
+            s_wh = data["wh"]
+            by_season[season] = {
+                "trips": len(s_rows),
+                "avg_distance_km": round(sum(s_dist) / len(s_dist), 1) if s_dist else None,
+                "avg_wh_per_km": round(sum(s_wh) / len(s_wh), 1) if s_wh else None,
+            }
+
+        winter_wh = by_season.get("winter", {}).get("avg_wh_per_km")
+        summer_wh = by_season.get("summer", {}).get("avg_wh_per_km")
+        winter_vs_summer = (
+            round((winter_wh - summer_wh) / summer_wh * 100.0, 1)
+            if winter_wh is not None and summer_wh else None
+        )
+        latest_vs_avg = (
+            round((latest_wh - avg_wh) / avg_wh * 100.0, 1)
+            if latest_wh is not None and avg_wh else None
+        )
+
+        routes.append({
+            "from": from_name,
+            "to": to_name,
+            "trips": len(ordered),
+            "excluded_energy_trips": excluded_energy,
+            "avg_distance_km": round(sum(distances) / len(distances), 1) if distances else None,
+            "avg_duration_min": round(sum(durations) / len(durations), 1) if durations else None,
+            "avg_wh_per_km": avg_wh,
+            "best_wh_per_km": best_wh,
+            "worst_wh_per_km": worst_wh,
+            "spread_pct": spread_pct,
+            "by_season": by_season,
+            "winter_vs_summer_pct": winter_vs_summer,
+            "latest_vs_avg_pct": latest_vs_avg,
+        })
+
+    routes.sort(key=lambda x: (-x["trips"], x["from"], x["to"]))
+    total_matching = len(routes)
+    return {
+        "route_count": min(total_matching, limit),
+        "total_matching_routes": total_matching,
+        "routes": routes[:limit],
+    }
+
+
+@mcp.tool()
+async def tesla_route_compare(
+    min_trips: int = 3,
+    days: int | None = None,
+    limit: int = 10,
+    car_id: int | None = None,
+) -> str:
+    """Compare efficiency across repeated routes (same start/end address).
+
+    Shows seasonal differences (winter vs summer) and drift vs route average.
+    Args:
+        min_trips: Minimum trips for a route to be included (2-100, default: 3)
+        days: Look-back window in days (default: all time)
+        limit: Maximum number of routes returned (1-50, default: 10)
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info(f"[TOOL] tesla_route_compare called: min_trips={min_trips} days={days} limit={limit}")
+    effective_car_id = _effective_car_id(car_id)
+    if not isinstance(min_trips, int) or min_trips < 2 or min_trips > 100:
+        return "❌ min_trips must be between 2 and 100"
+    if not isinstance(limit, int) or limit < 1 or limit > 50:
+        return "❌ limit must be between 1 and 50"
+    try:
+        days = _validate_days(days)
+    except ValueError as e:
+        return f"❌ {e}"
+    return await _cached_result(
+        _vkey("route_compare", effective_car_id, min_trips, days, limit),
+        ttl=3600,
+        fn=lambda: _route_compare_compute(effective_car_id, min_trips, days, limit),
+    )
+
+
+async def _route_compare_compute(
+    effective_car_id: int,
+    min_trips: int,
+    days: int | None,
+    limit: int,
+) -> str:
+    kwh_per_km = _get_car_config(effective_car_id)["kwh_per_km"]
+    cutoff = _cutoff_from_days(days).isoformat()
+    end = _utcnow().isoformat()
+    rows = await _query_async(
+        f"""
+        /* v13:route_compare */
+        SELECT d.start_address_id, d.end_address_id,
+               sa.display_name AS start_location,
+               ea.display_name AS end_location,
+               d.start_date, d.distance, d.duration_min,
+               d.start_ideal_range_km, d.end_ideal_range_km,
+               d.outside_temp_avg
+        FROM drives d
+        LEFT JOIN addresses sa ON d.start_address_id = sa.id
+        LEFT JOIN addresses ea ON d.end_address_id = ea.id
+        WHERE d.car_id = %s
+          AND d.start_date >= %s AND d.start_date < %s
+          AND d.end_date IS NOT NULL
+          AND d.distance > 0
+          AND d.start_address_id IS NOT NULL
+          AND d.end_address_id IS NOT NULL
+        ORDER BY d.start_date DESC
+        {_limit_sql(LIMIT_ROUTE_DRIVES)}
+        """,
+        (effective_car_id, cutoff, end),
+    )
+    result = _calc_route_compare(rows, kwh_per_km, min_trips, limit)
+    result["days"] = days
+    result["min_trips"] = min_trips
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
 # -- Entry point ---------------------------------------------------------------
 
 if __name__ == "__main__":
