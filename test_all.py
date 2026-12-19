@@ -983,7 +983,7 @@ async def _test_single_flight_async():
         def __init__(self, *a, **k): pass
         async def __aenter__(self): return self
         async def __aexit__(self, *a): return False
-        async def aclose(self): pass
+        def aclose(self): pass
         async def get(self, url, params=None):
             call_count["geo"] += 1
             await asyncio.sleep(0.02)  # widen the race window
