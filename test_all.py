@@ -157,6 +157,33 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
         ]
     if "/* v13:habits_dc */" in s:
         return [{"session_id": 1, "max_kw": 7.0, "fast": False}]
+    if "/* v13:stability_sessions */" in s:
+        return [{"id": 1, "start_date": _NOW - timedelta(days=1),
+                 "end_date": _NOW - timedelta(days=1) + timedelta(hours=3),
+                 "duration_min": 180, "start_battery_level": 30,
+                 "end_battery_level": 80, "charge_energy_added": 30.0,
+                 "location": "Home"}]
+    if "/* v13:stability_samples */" in s:
+        return [
+            {"charging_process_id": 1, "date": "2026-01-01T10:00:00+00:00",
+             "charger_power": 3.6, "charger_voltage": 230, "charger_current": 16,
+             "fast_charger_present": False},
+            {"charging_process_id": 1, "date": "2026-01-01T10:05:00+00:00",
+             "charger_power": 3.6, "charger_voltage": 230, "charger_current": 16,
+             "fast_charger_present": False},
+            {"charging_process_id": 1, "date": "2026-01-01T10:10:00+00:00",
+             "charger_power": 3.6, "charger_voltage": 230, "charger_current": 16,
+             "fast_charger_present": False},
+            {"charging_process_id": 1, "date": "2026-01-01T10:15:00+00:00",
+             "charger_power": 2.3, "charger_voltage": 230, "charger_current": 10,
+             "fast_charger_present": False},
+            {"charging_process_id": 1, "date": "2026-01-01T10:20:00+00:00",
+             "charger_power": 2.3, "charger_voltage": 230, "charger_current": 10,
+             "fast_charger_present": False},
+            {"charging_process_id": 1, "date": "2026-01-01T10:25:00+00:00",
+             "charger_power": 2.2, "charger_voltage": 220, "charger_current": 10,
+             "fast_charger_present": False},
+        ]
     # ---- monthly_summary (CTE joining drives + charging + vampire) ---------
     # Must be matched BEFORE the generic "lead(ts)" and "from drives" checks
     # because the joined SQL contains both patterns.
@@ -1571,6 +1598,54 @@ def test_v13_features():
     check("v1.3 charging_habits tool returns score and distribution",
           "score" in _hab_tool and "soc_distribution" in _hab_tool
           and _hab_tool["charging_stats"]["sessions"] == 2)
+
+    # ---- Task 13: tesla_charging_stability ----
+    _st0 = datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc)
+    _st_rows = [
+        {"date": _st0 + timedelta(minutes=5 * i),
+         "charger_power": p, "charger_voltage": v, "charger_current": c,
+         "fast_charger_present": False}
+        for i, (p, v, c) in enumerate([
+            (3.6, 230, 16), (3.6, 230, 16), (3.6, 230, 16),
+            (2.3, 230, 10), (2.3, 230, 10), (2.2, 220, 10),
+        ])
+    ]
+    _sta = tesla._analyze_ac_stability({"id": 1}, _st_rows)
+    check("v1.3 ac_stability voltage drop and derate",
+          abs(_sta["voltage_drop_pct"] - 4.35) <= 0.05
+          and _sta["current_derate_events"] >= 1
+          and _sta["stability_score"] < 100 and len(_sta["issues"]) >= 1,
+          str({k: _sta.get(k) for k in ("voltage_drop_pct", "current_derate_events", "stability_score")}))
+    _st_gap_rows = [
+        {"date": _st0 + timedelta(minutes=m),
+         "charger_power": 3.6, "charger_voltage": 230, "charger_current": 16,
+         "fast_charger_present": False}
+        for m in (0, 5, 10, 40, 45)
+    ]
+    _sta_gap = tesla._analyze_ac_stability({"id": 2}, _st_gap_rows)
+    check("v1.3 ac_stability detects sample gaps and reports issues",
+          len(_sta_gap["gaps"]) == 1 and len(_sta_gap["issues"]) >= 1,
+          str(_sta_gap.get("gaps")))
+    _sta_one = tesla._analyze_ac_stability({"id": 3}, _st_rows[:1])
+    check("v1.3 ac_stability single sample -> score None",
+          _sta_one["stability_score"] is None)
+    check("v1.3 ac_stability empty -> score None",
+          tesla._analyze_ac_stability({"id": 4}, [])["stability_score"] is None)
+    _st_tool = _json.loads(asyncio.run(tesla.tesla_charging_stability(days=90)))
+    check("v1.3 charging_stability tool summarizes AC session",
+          _st_tool["sessions_analyzed"] == 1
+          and _st_tool["sessions"][0]["charge_id"] == 1,
+          str(_st_tool)[:200])
+    _saved_qq, _saved_qq1 = tesla._query, tesla._query_one
+    try:
+        tesla._query = lambda sql, params=(): []
+        tesla._query_one = lambda sql, params=(): None
+        _st_empty = _json.loads(asyncio.run(tesla.tesla_charging_stability(days=90, car_id=78)))
+        check("v1.3 charging_stability no telemetry -> unavailable",
+              _st_empty["per_sample_telemetry_available"] is False
+              and _st_empty["sessions"] == [])
+    finally:
+        tesla._query, tesla._query_one = _saved_qq, _saved_qq1
 
 
 def main():

@@ -8528,6 +8528,223 @@ async def _charging_habits_compute(effective_car_id: int, days: int | None) -> s
     return json.dumps(stats, ensure_ascii=False, indent=2)
 
 
+def _median(values: list[float]) -> float:
+    s = sorted(values)
+    n = len(s)
+    if n == 0:
+        return 0.0
+    return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2.0
+
+
+def _analyze_ac_stability(session_meta: dict, rows: list[dict]) -> dict:
+    """Analyze one AC charging session's voltage/current stability."""
+    parsed = []
+    for r in rows or []:
+        dt = _coerce_dt(r.get("date"))
+        if dt is not None:
+            parsed.append((dt, r))
+    parsed.sort(key=lambda x: x[0])
+
+    powers = [float(r["charger_power"]) for _, r in parsed if r.get("charger_power") is not None]
+    max_kw = round(max(powers), 2) if powers else None
+    avg_kw = round(sum(powers) / len(powers), 2) if powers else None
+
+    raw_volts = [float(r["charger_voltage"]) for _, r in parsed
+                 if r.get("charger_voltage") is not None]
+    volts = [v for v in raw_volts if v >= 100] or raw_volts
+    voltage_avg = round(sum(volts) / len(volts), 1) if volts else None
+    voltage_min = round(min(volts), 1) if volts else None
+    voltage_drop = None
+    if volts:
+        baseline = _median(volts)
+        if baseline > 0:
+            voltage_drop = max(0.0, round((baseline - min(volts)) / baseline * 100.0, 2))
+
+    if len(parsed) < 2:
+        return {
+            "max_kw": max_kw,
+            "avg_kw": avg_kw,
+            "voltage_avg_v": voltage_avg,
+            "voltage_min_v": voltage_min,
+            "voltage_drop_pct": None,
+            "current_derate_events": 0,
+            "gaps": [],
+            "stability_score": None,
+            "issues": ["样本不足（少于 2 条采样）"] if parsed else ["无采样数据"],
+        }
+
+    cur_vals = [float(r["charger_current"]) if r.get("charger_current") is not None else None
+                for _, r in parsed]
+    derate = 0
+    i = 1
+    while i < len(parsed):
+        prev_c = cur_vals[i - 1]
+        cur_c = cur_vals[i]
+        if prev_c is not None and cur_c is not None and prev_c > 0 and cur_c <= prev_c * 0.8:
+            recovered = any(
+                cur_vals[j] is not None and cur_vals[j] >= prev_c * 0.9
+                for j in range(i + 1, min(len(parsed), i + 4))
+            )
+            if not recovered:
+                derate += 1
+                i += 3
+                continue
+        i += 1
+
+    diffs = [(parsed[j][0] - parsed[j - 1][0]).total_seconds() / 60.0
+             for j in range(1, len(parsed))]
+    median_interval = _median(diffs)
+    threshold = max(10.0, 3.0 * median_interval)
+    gaps = []
+    for j in range(1, len(parsed)):
+        gap_min = diffs[j - 1]
+        if gap_min > threshold:
+            gaps.append({
+                "start": parsed[j - 1][0].isoformat(),
+                "end": parsed[j][0].isoformat(),
+                "minutes": round(gap_min, 1),
+            })
+
+    score = 100.0
+    if voltage_drop is not None:
+        score -= voltage_drop * 2.0
+    score -= derate * 10.0
+    score -= len(gaps) * 10.0
+    score_int = int(round(max(0.0, min(100.0, score))))
+
+    issues = []
+    if voltage_drop is not None and voltage_drop > 3.0:
+        issues.append(f"电压跌落 {voltage_drop}%")
+    if derate:
+        issues.append(f"检测到 {derate} 次电流降档")
+    if gaps:
+        issues.append(f"采样中断 {len(gaps)} 次")
+
+    return {
+        "max_kw": max_kw,
+        "avg_kw": avg_kw,
+        "voltage_avg_v": voltage_avg,
+        "voltage_min_v": voltage_min,
+        "voltage_drop_pct": voltage_drop,
+        "current_derate_events": derate,
+        "gaps": gaps,
+        "stability_score": score_int,
+        "issues": issues,
+    }
+
+
+@mcp.tool()
+async def tesla_charging_stability(days: int = 90, car_id: int | None = None) -> str:
+    """AC charging stability: voltage drops, current derating, sample gaps.
+
+    Reads per-sample telemetry from TeslaMate's `charges` table (AC sessions only).
+    Args:
+        days: Look-back window in days (default: 90)
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info(f"[TOOL] tesla_charging_stability called: days={days}")
+    effective_car_id = _effective_car_id(car_id)
+    try:
+        days = _validate_days(days)
+    except ValueError as e:
+        return f"❌ {e}"
+    return await _cached_result(
+        _vkey("charging_stability", effective_car_id, days),
+        ttl=3600,
+        fn=lambda: _charging_stability_compute(effective_car_id, days),
+    )
+
+
+async def _charging_stability_compute(effective_car_id: int, days: int | None) -> str:
+    cutoff = _cutoff_from_days(days).isoformat()
+    end = _utcnow().isoformat()
+    sessions = await _query_async(
+        f"""
+        /* v13:stability_sessions */
+        SELECT cp.id, cp.start_date, cp.end_date, cp.duration_min,
+               cp.start_battery_level, cp.end_battery_level, cp.charge_energy_added,
+               COALESCE(gf.name, a.display_name) AS location
+        FROM charging_processes cp
+        LEFT JOIN geofences gf ON gf.id = cp.geofence_id
+        LEFT JOIN addresses a ON a.id = cp.address_id
+        WHERE cp.car_id = %s AND cp.end_date IS NOT NULL
+          AND cp.start_date >= %s AND cp.start_date < %s
+        ORDER BY cp.start_date DESC
+        {_limit_sql(LIMIT_CHARGING)}
+        """,
+        (effective_car_id, cutoff, end),
+    )
+    ids = [s.get("id") for s in sessions if s.get("id") is not None]
+    sample_rows: list[dict] = []
+    if ids:
+        try:
+            sample_rows = await _query_async(
+                f"""
+                /* v13:stability_samples */
+                SELECT c.charging_process_id, c.date, c.charger_power,
+                       c.charger_voltage, c.charger_current, c.fast_charger_present
+                FROM charges c
+                WHERE c.charging_process_id = ANY(%s)
+                  AND c.fast_charger_present IS NOT TRUE
+                ORDER BY c.charging_process_id, c.date ASC
+                {_limit_sql(LIMIT_CHARGING_STABILITY_ROWS)}
+                """,
+                (ids,),
+            )
+        except psycopg2.Error as exc:
+            if getattr(exc, "pgcode", None) not in ("42P01", "42703"):
+                raise
+            sample_rows = []
+    if not sample_rows:
+        return json.dumps({
+            "days": days,
+            "per_sample_telemetry_available": False,
+            "sessions_analyzed": 0,
+            "anomalies_count": 0,
+            "summary": {"avg_score": None, "median_score": None},
+            "sessions": [],
+            "note": "No per-sample AC charging telemetry found (charges table missing/empty or no AC sessions).",
+        }, ensure_ascii=False, indent=2)
+
+    meta_map = {s.get("id"): s for s in sessions}
+    grouped: dict = {}
+    for r in sample_rows:
+        grouped.setdefault(r.get("charging_process_id"), []).append(r)
+
+    analyzed = []
+    for cid, rows in grouped.items():
+        meta = meta_map.get(cid, {"id": cid})
+        stats = _analyze_ac_stability(meta, rows)
+        if stats["stability_score"] is None:
+            continue
+        anomaly = (bool(stats["gaps"]) or stats["current_derate_events"] > 0
+                   or (stats["voltage_drop_pct"] or 0) > 3.0)
+        analyzed.append({
+            "charge_id": cid,
+            "date": _fmt_record_date(meta.get("start_date")),
+            "location": meta.get("location") or "Unknown",
+            **stats,
+            "anomaly": anomaly,
+        })
+
+    analyzed.sort(key=lambda s: s["stability_score"])
+    scores = [s["stability_score"] for s in analyzed]
+    result = {
+        "days": days,
+        "per_sample_telemetry_available": True,
+        "sessions_analyzed": len(analyzed),
+        "anomalies_count": sum(1 for s in analyzed if s["anomaly"]),
+        "summary": {
+            "avg_score": round(sum(scores) / len(scores), 1) if scores else None,
+            "median_score": round(_median(scores), 1) if scores else None,
+        },
+        "sessions": analyzed[:20],
+    }
+    if len(analyzed) > 20:
+        result["capped"] = True
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
 # -- Entry point ---------------------------------------------------------------
 
 if __name__ == "__main__":
