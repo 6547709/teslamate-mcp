@@ -2119,7 +2119,7 @@ async def tesla_charges(
         cost_str = f", RMB{cost:.2f}" if cost else ""
 
         lines.append(
-            f"- {date_str} -> {end_str}\n"
+            f"- #{r.get('session_id', '?')} {date_str} -> {end_str}\n"
             f"  {kwh_added:.1f} kWh added ({start_pct}% -> {end_pct}%), "
             f"{dur} min{cost_str}\n"
             f"  Location: {loc}{f' ({city})' if city else ''}"
@@ -6980,6 +6980,274 @@ async def _driving_heatmap_compute(effective_car_id: int, year: int, metric: str
         "levels_legend": {"0": legend_chars[0], "1": legend_chars[1],
                           "2": legend_chars[2], "3": legend_chars[3], "4": legend_chars[4]},
     }
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+def _coerce_dt(raw) -> datetime | None:
+    """Coerce DB/string timestamps into timezone-aware UTC datetimes."""
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo else raw.replace(tzinfo=timezone.utc)
+    if isinstance(raw, date):
+        return datetime(raw.year, raw.month, raw.day, tzinfo=timezone.utc)
+    s = str(raw).strip().replace("Z", "+00:00")
+    dt = datetime.fromisoformat(s)
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _analyze_charging_curve(rows: list[dict], meta: dict) -> dict:
+    """Summarize per-sample charging telemetry into a SOC-bucketed curve."""
+    parsed = []
+    for r in rows or []:
+        dt = _coerce_dt(r.get("date"))
+        parsed.append((dt, r))
+    parsed.sort(key=lambda x: (x[0] is None, x[0] or datetime.min.replace(tzinfo=timezone.utc)))
+
+    powers = [float(r.get("charger_power")) for _, r in parsed
+              if r.get("charger_power") is not None]
+    peak_power = max(powers) if powers else None
+    available = len(parsed) >= 2
+
+    dur = meta.get("duration_min")
+    kwh_added = meta.get("charge_energy_added")
+    if kwh_added is not None and dur and float(dur) > 0:
+        avg_power = round(float(kwh_added) * 60.0 / float(dur), 1)
+    elif powers:
+        avg_power = round(sum(powers) / len(powers), 1)
+    else:
+        avg_power = None
+
+    is_dc = any(bool(r.get("fast_charger_present")) for _, r in parsed) or (
+        peak_power is not None and peak_power >= 20
+    )
+
+    start_dt = _coerce_dt(meta.get("start_date")) or (parsed[0][0] if parsed else None)
+
+    buckets: dict[int, list[tuple[datetime | None, dict]]] = {}
+    for dt, r in parsed:
+        soc = r.get("battery_level")
+        if soc is None:
+            continue
+        b = int(float(soc) // 5) * 5
+        buckets.setdefault(b, []).append((dt, r))
+
+    curve = []
+    for b in sorted(buckets):
+        grp = buckets[b]
+        grp_power = [float(r.get("charger_power")) for _, r in grp
+                     if r.get("charger_power") is not None]
+        grp_v = [float(r.get("charger_voltage")) for _, r in grp
+                 if r.get("charger_voltage") is not None]
+        grp_i = [float(r.get("charger_current")) for _, r in grp
+                 if r.get("charger_current") is not None]
+        grp_soc = [float(r.get("battery_level")) for _, r in grp
+                   if r.get("battery_level") is not None]
+        last_dt, last_r = grp[-1]
+        time_min = None
+        if last_dt is not None and start_dt is not None:
+            time_min = round((last_dt - start_dt).total_seconds() / 60.0, 1)
+        energy = last_r.get("charge_energy_added")
+        curve.append({
+            "soc": round(sum(grp_soc) / len(grp_soc), 1) if grp_soc else float(b),
+            "power_kw": round(sum(grp_power) / len(grp_power), 1) if grp_power else None,
+            "max_power_kw": round(max(grp_power), 1) if grp_power else None,
+            "voltage_v": round(sum(grp_v) / len(grp_v), 1) if grp_v else None,
+            "current_a": round(sum(grp_i) / len(grp_i), 1) if grp_i else None,
+            "energy_kwh": round(float(energy), 1) if energy is not None else None,
+            "time_min": time_min,
+        })
+
+    taper_soc = None
+    if peak_power is not None and peak_power > 0:
+        peak_idx = next((i for i, (_, r) in enumerate(parsed)
+                         if r.get("charger_power") is not None
+                         and float(r["charger_power"]) == peak_power), None)
+        if peak_idx is not None:
+            for _, r in parsed[peak_idx + 1:]:
+                p = r.get("charger_power")
+                s = r.get("battery_level")
+                if p is not None and s is not None and float(p) < peak_power * 0.5:
+                    taper_soc = s
+                    break
+
+    time_10_80 = None
+    start_soc = meta.get("start_battery_level")
+    end_soc = meta.get("end_battery_level")
+    if (start_soc is not None and end_soc is not None
+            and float(start_soc) <= 10 and float(end_soc) >= 80):
+        t80 = None
+        for dt, r in parsed:
+            s = r.get("battery_level")
+            if s is not None and float(s) >= 80 and dt is not None and start_dt is not None:
+                t80 = (dt - start_dt).total_seconds() / 60.0
+                break
+        if t80 is None and dur is not None:
+            t80 = float(dur)
+        if t80 is not None:
+            time_10_80 = round(t80, 1)
+
+    return {
+        "per_sample_telemetry_available": available,
+        "is_dc": is_dc,
+        "peak_power_kw": round(peak_power, 1) if peak_power is not None else None,
+        "avg_power_kw": avg_power,
+        "taper_soc": taper_soc,
+        "time_10_80_min": time_10_80,
+        "curve": curve,
+    }
+
+
+@mcp.tool()
+async def tesla_charging_curve(
+    charge_id: int | None = None,
+    compare_count: int = 0,
+    car_id: int | None = None,
+) -> str:
+    """Charging power curve by SOC with optional DC session comparison.
+
+    Reads per-sample telemetry from TeslaMate's `charges` table. JSON numeric
+    fields are canonical metric (kW, V, A, kWh, %).
+
+    Args:
+        charge_id: Charging session ID (default: latest completed session)
+        compare_count: 0-5 recent DC sessions to compare against the target
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info(f"[TOOL] tesla_charging_curve called: charge_id={charge_id}, compare={compare_count}")
+    if not isinstance(compare_count, int) or compare_count < 0 or compare_count > 5:
+        return "❌ compare_count must be between 0 and 5"
+    effective_car_id = _effective_car_id(car_id)
+    ttl = 300 if charge_id is None else 86400
+    return await _cached_result(
+        _vkey("chg_curve", effective_car_id, charge_id, compare_count),
+        ttl=ttl,
+        fn=lambda: _charging_curve_compute(effective_car_id, charge_id, compare_count),
+    )
+
+
+def _charge_summary(m: dict | None) -> dict | None:
+    if not m:
+        return None
+    start_dt = _coerce_dt(m.get("start_date"))
+    return {
+        "charge_id": m.get("id"),
+        "date": _format_dt(start_dt) if start_dt else None,
+        "start_soc": m.get("start_battery_level"),
+        "end_soc": m.get("end_battery_level"),
+        "kwh_added": round(float(m.get("charge_energy_added") or 0), 1),
+        "duration_min": m.get("duration_min"),
+        "cost": m.get("cost"),
+        "location": m.get("location") or "Unknown",
+    }
+
+
+async def _charging_curve_compute(effective_car_id: int, charge_id: int | None,
+                                   compare_count: int) -> str:
+    meta = await _query_one_async(
+        """
+        /* v13:curve_meta */
+        SELECT cp.id, cp.start_date, cp.end_date, cp.duration_min,
+               cp.start_battery_level, cp.end_battery_level,
+               cp.charge_energy_added, cp.cost,
+               COALESCE(gf.name, a.display_name) AS location
+        FROM charging_processes cp
+        LEFT JOIN geofences gf ON gf.id = cp.geofence_id
+        LEFT JOIN addresses a ON a.id = cp.address_id
+        WHERE cp.car_id = %s AND cp.end_date IS NOT NULL
+          AND (%s IS NULL OR cp.id = %s)
+        ORDER BY cp.start_date DESC
+        LIMIT 1
+        """,
+        (effective_car_id, charge_id, charge_id),
+    )
+    if not meta:
+        return f"❌ Charging session {charge_id} not found for this car."
+
+    async def _fetch_samples(cid: int) -> list[dict] | None:
+        try:
+            return await _query_async(
+                f"""
+                /* v13:curve_samples */
+                SELECT date, battery_level, charger_power, charger_voltage,
+                       charger_current, charger_phase, fast_charger_present,
+                       charge_energy_added
+                FROM charges
+                WHERE charging_process_id = %s
+                ORDER BY date ASC
+                {_limit_sql(LIMIT_CURVE_ROWS)}
+                """,
+                (cid,),
+            )
+        except psycopg2.Error as exc:
+            if getattr(exc, "pgcode", None) in ("42P01", "42703"):
+                return None
+            raise
+
+    samples = await _fetch_samples(meta["id"])
+    summary = _charge_summary(meta)
+    if samples is None:
+        return json.dumps({
+            "charge": summary,
+            "per_sample_telemetry_available": False,
+            "peak_power_kw": None, "avg_power_kw": None, "taper_soc": None,
+            "time_10_80_min": None, "is_dc": None, "curve": [], "comparison": [],
+            "note": "TeslaMate per-sample charges telemetry is unavailable in this database.",
+        }, ensure_ascii=False, indent=2)
+
+    analysis = _analyze_charging_curve(samples, meta)
+    result = {
+        "charge": summary,
+        **{k: analysis[k] for k in (
+            "per_sample_telemetry_available", "is_dc", "peak_power_kw",
+            "avg_power_kw", "taper_soc", "time_10_80_min", "curve",
+        )},
+        "comparison": [],
+    }
+    if not analysis["per_sample_telemetry_available"]:
+        result["note"] = "No per-sample charge telemetry found for this session (too few samples or not recorded)."
+
+    if compare_count > 0:
+        compare_metas = await _query_async(
+            """
+            /* v13:curve_dc_ids */
+            SELECT cp.id, cp.start_date, cp.end_date, cp.duration_min,
+                   cp.start_battery_level, cp.end_battery_level,
+                   cp.charge_energy_added, cp.cost,
+                   COALESCE(gf.name, a.display_name) AS location
+            FROM charging_processes cp
+            JOIN charges c ON c.charging_process_id = cp.id
+            LEFT JOIN geofences gf ON gf.id = cp.geofence_id
+            LEFT JOIN addresses a ON a.id = cp.address_id
+            WHERE cp.car_id = %s AND cp.end_date IS NOT NULL AND cp.id <> %s
+              AND (c.fast_charger_present IS TRUE OR c.charger_power >= 20)
+            GROUP BY cp.id, gf.name, a.display_name
+            ORDER BY cp.start_date DESC
+            LIMIT %s
+            """,
+            (effective_car_id, meta["id"], compare_count),
+        )
+        for cm in compare_metas:
+            csamples = await _fetch_samples(cm["id"])
+            can = _analyze_charging_curve(csamples or [], cm)
+            csum = _charge_summary(cm)
+            delta_peak = None
+            if can.get("peak_power_kw") is not None and analysis.get("peak_power_kw") is not None:
+                delta_peak = round(can["peak_power_kw"] - analysis["peak_power_kw"], 1)
+            result["comparison"].append({
+                "charge_id": csum["charge_id"],
+                "date": csum["date"],
+                "start_soc": csum["start_soc"],
+                "end_soc": csum["end_soc"],
+                "kwh_added": csum["kwh_added"],
+                "duration_min": csum["duration_min"],
+                "location": csum["location"],
+                "per_sample_telemetry_available": can["per_sample_telemetry_available"],
+                "peak_power_kw": can["peak_power_kw"],
+                "avg_power_kw": can["avg_power_kw"],
+                "taper_soc": can["taper_soc"],
+                "delta_peak_kw": delta_peak,
+            })
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 

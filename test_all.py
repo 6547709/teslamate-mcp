@@ -86,6 +86,25 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
             {"local_date": "2025-03-04", "distance": 50.0, "trips": 3, "duration_min": 70, "range_delta": 33.0},
             {"local_date": "2025-03-05", "distance": 20.0, "trips": 1, "duration_min": 25, "range_delta": 14.0},
         ]
+    if "/* v13:curve_samples */" in s:
+        return [
+            {"date": "2026-01-01T10:00:00+00:00", "battery_level": 20, "charger_power": 150,
+             "charger_voltage": 400, "charger_current": 375, "charger_phase": 3,
+             "fast_charger_present": True, "charge_energy_added": 10.0},
+            {"date": "2026-01-01T10:10:00+00:00", "battery_level": 50, "charger_power": 120,
+             "charger_voltage": 400, "charger_current": 300, "charger_phase": 3,
+             "fast_charger_present": True, "charge_energy_added": 40.0},
+            {"date": "2026-01-01T10:25:00+00:00", "battery_level": 80, "charger_power": 40,
+             "charger_voltage": 400, "charger_current": 100, "charger_phase": 3,
+             "fast_charger_present": True, "charge_energy_added": 70.0},
+        ]
+    if "/* v13:curve_dc_ids */" in s:
+        return [{
+            "id": 2, "start_date": "2026-01-02T10:00:00+00:00",
+            "end_date": "2026-01-02T10:20:00+00:00", "duration_min": 20,
+            "start_battery_level": 10, "end_battery_level": 70,
+            "charge_energy_added": 40.0, "cost": 50.0, "location": "Supercharger",
+        }]
     # ---- monthly_summary (CTE joining drives + charging + vampire) ---------
     # Must be matched BEFORE the generic "lead(ts)" and "from drives" checks
     # because the joined SQL contains both patterns.
@@ -160,6 +179,7 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
         if "charge_windows" in s or "lead(cp" in s:
             return None
         return [{
+            "session_id": 1,
             "start_date": _NOW - timedelta(days=1), "end_date": _NOW - timedelta(days=1) + timedelta(hours=1),
             "charge_energy_added": 30.0, "charge_energy_used": 32.0, "duration_min": 60,
             "start_battery_level": 40, "end_battery_level": 80, "cost": 18.0,
@@ -199,6 +219,11 @@ def _fake_query_one(sql: str, params: tuple = ()):
         return {"longest_drive_km": 320.0, "fastest_kmh": 165.0,
                 "coldest_drive_c": -5.0, "hottest_drive_c": 38.0,
                 "earliest_dep_min": 372, "latest_dep_min": 1428}
+    if "/* v13:curve_meta */" in s:
+        return {"id": 1, "start_date": "2026-01-01T10:00:00+00:00",
+                "end_date": "2026-01-01T10:30:00+00:00", "duration_min": 30,
+                "start_battery_level": 20, "end_battery_level": 80,
+                "charge_energy_added": 70.0, "cost": 80.0, "location": "Supercharger"}
     # health check
     if "select 1 as ok" in s:
         return {"ok": 1, "ts": _NOW, "db": "teslamate"}
@@ -1176,6 +1201,40 @@ def test_v13_features():
           len(_hm["grid_lines"]) in (53, 54), f"len={len(_hm.get('grid_lines', []))}")
     check("v1.3 driving_heatmap invalid metric -> error",
           asyncio.run(tesla.tesla_driving_heatmap(metric="bogus")).startswith("❌"))
+
+    # ---- Task 5: tesla_charging_curve + tesla_charges id display ----
+    _c0 = datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc)
+    _curve_rows = [
+        {"date": _c0, "battery_level": 20, "charger_power": 150,
+         "charger_voltage": 400, "charger_current": 375, "charger_phase": 3,
+         "fast_charger_present": True, "charge_energy_added": 10.0},
+        {"date": _c0 + timedelta(minutes=10), "battery_level": 50, "charger_power": 120,
+         "charger_voltage": 400, "charger_current": 300, "charger_phase": 3,
+         "fast_charger_present": True, "charge_energy_added": 40.0},
+        {"date": _c0 + timedelta(minutes=25), "battery_level": 80, "charger_power": 40,
+         "charger_voltage": 400, "charger_current": 100, "charger_phase": 3,
+         "fast_charger_present": True, "charge_energy_added": 70.0},
+    ]
+    _cmeta = {"start_date": _c0, "end_date": _c0 + timedelta(minutes=30),
+              "duration_min": 30, "start_battery_level": 20,
+              "end_battery_level": 80, "charge_energy_added": 70.0}
+    _ca = tesla._analyze_charging_curve(_curve_rows, _cmeta)
+    check("v1.3 analyze_charging_curve peak/taper",
+          _ca["peak_power_kw"] == 150.0 and _ca["taper_soc"] == 80
+          and len(_ca["curve"]) >= 1 and _ca["per_sample_telemetry_available"] is True,
+          str({k: _ca.get(k) for k in ("peak_power_kw", "taper_soc", "curve")}))
+    _ca_empty = tesla._analyze_charging_curve([], _cmeta)
+    check("v1.3 analyze_charging_curve empty -> telemetry unavailable",
+          _ca_empty["per_sample_telemetry_available"] is False)
+    check("v1.3 charging_curve compare_count invalid -> error",
+          asyncio.run(tesla.tesla_charging_curve(compare_count=6)).startswith("❌"))
+    _cv = _json.loads(asyncio.run(tesla.tesla_charging_curve(compare_count=1)))
+    check("v1.3 charging_curve output and comparison",
+          _cv["peak_power_kw"] == 150.0 and len(_cv["curve"]) >= 1
+          and len(_cv["comparison"]) == 1,
+          str(_cv.get("comparison")))
+    _chg = asyncio.run(tesla.tesla_charges(days=30))
+    check("v1.3 tesla_charges displays session id", "#1" in _chg, _chg[:120])
 
 
 def main():
