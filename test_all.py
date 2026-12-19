@@ -144,6 +144,19 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
              "visits": 3, "first_visit": _NOW - timedelta(days=50),
              "last_visit": _NOW - timedelta(days=10)},
         ]
+    if "/* v13:habits_hourly_soc */" in s:
+        return [{"hr": _NOW - timedelta(hours=i), "level": 50.0} for i in range(24)]
+    if "/* v13:habits_sessions */" in s:
+        return [
+            {"id": 1, "start_date": _NOW - timedelta(days=2), "end_date": _NOW - timedelta(days=2) + timedelta(hours=1),
+             "start_battery_level": 15, "end_battery_level": 80,
+             "charge_energy_added": 40.0, "duration_min": 60, "cost": 24.0},
+            {"id": 2, "start_date": _NOW - timedelta(days=5), "end_date": _NOW - timedelta(days=5) + timedelta(hours=2),
+             "start_battery_level": 50, "end_battery_level": 100,
+             "charge_energy_added": 35.0, "duration_min": 90, "cost": 20.0},
+        ]
+    if "/* v13:habits_dc */" in s:
+        return [{"session_id": 1, "max_kw": 7.0, "fast": False}]
     # ---- monthly_summary (CTE joining drives + charging + vampire) ---------
     # Must be matched BEFORE the generic "lead(ts)" and "from drives" checks
     # because the joined SQL contains both patterns.
@@ -1524,6 +1537,40 @@ def test_v13_features():
               str([r["value"] for r in _rb_empty["records"]]))
     finally:
         tesla._query, tesla._query_one = _saved_qq, _saved_qq1
+
+    # ---- Task 12: tesla_charging_habits ----
+    _ht0 = datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)
+    _h_high = [{"hr": _ht0 + timedelta(hours=i), "level": 90.0} for i in range(24)]
+    _hab_high = tesla._calc_charging_habits(_h_high, [], {}, 1)
+    check("v1.3 charging_habits high SOC dwell -> factor and score < 100",
+          _hab_high["soc_distribution"]["high_pct"] == 100.0
+          and _hab_high["score"] < 100 and len(_hab_high["factors"]) >= 1,
+          str(_hab_high.get("score")))
+    _h_ok = [{"hr": _ht0 + timedelta(hours=i), "level": 50.0} for i in range(24)]
+    _hab_ok = tesla._calc_charging_habits(_h_ok, [], {}, 1)
+    check("v1.3 charging_habits healthy SOC dwell -> no deduction",
+          _hab_ok["soc_distribution"]["healthy_pct"] == 100.0
+          and _hab_ok["score"] >= 90,
+          str(_hab_ok.get("score")))
+    _hab_empty = tesla._calc_charging_habits([], [], {}, 1)
+    check("v1.3 charging_habits empty -> pcts None, no crash",
+          _hab_empty["soc_distribution"]["low_pct"] is None
+          and _hab_empty["soc_distribution"]["healthy_pct"] is None)
+    _hab_sess = tesla._calc_charging_habits([], [
+        {"id": 1, "start_battery_level": 8, "end_battery_level": 99},
+        {"id": 2, "start_battery_level": 50, "end_battery_level": 80},
+    ], {1: {"max_kw": 150.0, "fast": True}, 2: {"max_kw": 7.0, "fast": False}}, 30)
+    check("v1.3 charging_habits session extremes and DC ratio",
+          _hab_sess["charging_stats"]["low_soc_start_count"] == 1
+          and _hab_sess["charging_stats"]["full_charge_count"] == 1
+          and _hab_sess["fast_charge_ratio_pct"] == 50.0,
+          str(_hab_sess.get("charging_stats")))
+    check("v1.3 charging_habits days=0 -> error",
+          asyncio.run(tesla.tesla_charging_habits(days=0)).startswith("❌"))
+    _hab_tool = _json.loads(asyncio.run(tesla.tesla_charging_habits(days=90)))
+    check("v1.3 charging_habits tool returns score and distribution",
+          "score" in _hab_tool and "soc_distribution" in _hab_tool
+          and _hab_tool["charging_stats"]["sessions"] == 2)
 
 
 def main():

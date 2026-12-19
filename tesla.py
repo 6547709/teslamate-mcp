@@ -8305,6 +8305,229 @@ async def _city_footprint_compute(effective_car_id: int, limit: int) -> str:
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 
+def _calc_charging_habits(hourly_rows: list[dict], sessions: list[dict],
+                          dc_map: dict, days: int) -> dict:
+    """Score battery-charging habits from hourly SOC samples and sessions."""
+    parsed = []
+    for r in hourly_rows or []:
+        dt = _coerce_dt(r.get("hr"))
+        lvl = r.get("level")
+        if dt is not None and lvl is not None:
+            parsed.append((dt, float(lvl)))
+    parsed.sort(key=lambda x: x[0])
+
+    band_labels = ["0-20", "20-40", "40-60", "60-80", "80-100"]
+    band_hours = [0.0] * 5
+    total_hours = 0.0
+    prev_dt = None
+    for dt, lvl in parsed:
+        if prev_dt is not None:
+            gap = (dt - prev_dt).total_seconds() / 3600.0
+            if gap > 2.0:
+                prev_dt = dt
+                continue
+        lvl = max(0.0, min(100.0, lvl))
+        idx = min(4, int(lvl // 20))
+        band_hours[idx] += 1.0
+        total_hours += 1.0
+        prev_dt = dt
+
+    if total_hours > 0:
+        pcts = [round(h / total_hours * 100.0, 1) for h in band_hours]
+        low_pct = pcts[0]
+        healthy_pct = round(sum(band_hours[1:4]) / total_hours * 100.0, 1)
+        high_pct = pcts[4]
+    else:
+        pcts = [None] * 5
+        low_pct = healthy_pct = high_pct = None
+
+    sessions = sessions or []
+    n_sessions = len(sessions)
+    starts = [float(s["start_battery_level"]) for s in sessions
+              if s.get("start_battery_level") is not None]
+    ends = [float(s["end_battery_level"]) for s in sessions
+            if s.get("end_battery_level") is not None]
+    avg_start = round(sum(starts) / len(starts), 1) if starts else None
+    avg_end = round(sum(ends) / len(ends), 1) if ends else None
+    full_count = sum(1 for e in ends if e >= 98)
+    low_count = sum(1 for s in starts if s <= 10)
+    full_ratio = full_count / n_sessions * 100.0 if n_sessions else 0.0
+    low_ratio = low_count / n_sessions * 100.0 if n_sessions else 0.0
+
+    fast_ratio = None
+    if dc_map:
+        dc_total = len(dc_map)
+        dc_count = sum(
+            1 for v in dc_map.values()
+            if v.get("fast") or (v.get("max_kw") is not None and float(v["max_kw"]) >= 20)
+        )
+        fast_ratio = round(dc_count / dc_total * 100.0, 1) if dc_total else None
+
+    high_pct_v = high_pct or 0.0
+    factors = []
+    deduction = 0
+    if high_pct_v > 40:
+        d = min(20, round((high_pct_v - 40) / 2))
+        deduction += d
+        factors.append({"factor": "high_soc_dwell", "deduction": d,
+                        "detail": f"80-100% 电量停留占比 {high_pct_v}%"})
+    if low_ratio > 10:
+        d = min(15, round((low_ratio - 10) * 1.5))
+        deduction += d
+        factors.append({"factor": "low_soc_start", "deduction": d,
+                        "detail": f"≤10% 电量开始充电占 {low_ratio:.1f}%"})
+    if full_ratio > 30:
+        d = min(10, round((full_ratio - 30) / 5))
+        deduction += d
+        factors.append({"factor": "full_charge_frequency", "deduction": d,
+                        "detail": f"充到 ≥98% 占 {full_ratio:.1f}%"})
+    if fast_ratio is not None and fast_ratio > 50:
+        d = min(10, round((fast_ratio - 50) / 5))
+        deduction += d
+        factors.append({"factor": "fast_charge_ratio", "deduction": d,
+                        "detail": f"快充占比 {fast_ratio}%"})
+
+    has_data = total_hours > 0 or n_sessions > 0
+    if not has_data:
+        score = None
+        grade = "数据不足"
+    else:
+        score = max(0, 100 - deduction)
+        if score >= 85:
+            grade = "优秀"
+        elif score >= 70:
+            grade = "良好"
+        elif score >= 50:
+            grade = "一般"
+        else:
+            grade = "待改善"
+
+    tips = []
+    if not has_data:
+        tips.append("充电与电量数据不足，继续积累记录后再评估。")
+    else:
+        if high_pct_v > 40:
+            tips.append("高电量停留占比较高，日常建议保持 20-80% 区间（LFP 车型请按手册定期充满校准）。")
+        if low_ratio > 10:
+            tips.append("低电量（≤10%）开始充电次数偏多，尽量提前补能。")
+        if full_ratio > 30:
+            tips.append("经常充到接近 100%，非 LFP 车型日常可设置 80% 上限。")
+        if fast_ratio is not None and fast_ratio > 50:
+            tips.append("快充占比较高，条件允许时优先慢充。")
+        if not tips:
+            tips.append("充电习惯良好，继续保持。")
+
+    return {
+        "days": days,
+        "soc_distribution": {
+            "buckets": [
+                {"band": band_labels[i], "hours": round(band_hours[i], 1), "pct": pcts[i]}
+                for i in range(5)
+            ],
+            "low_pct": low_pct,
+            "healthy_pct": healthy_pct,
+            "high_pct": high_pct,
+        },
+        "charging_stats": {
+            "sessions": n_sessions,
+            "avg_start_soc": avg_start,
+            "avg_end_soc": avg_end,
+            "full_charge_count": full_count,
+            "full_charge_ratio_pct": round(full_ratio, 1) if n_sessions else None,
+            "low_soc_start_count": low_count,
+            "low_soc_start_ratio_pct": round(low_ratio, 1) if n_sessions else None,
+        },
+        "fast_charge_ratio_pct": fast_ratio,
+        "score": score,
+        "grade": grade,
+        "factors": factors,
+        "tips": tips,
+    }
+
+
+@mcp.tool()
+async def tesla_charging_habits(days: int = 90, car_id: int | None = None) -> str:
+    """Battery-care charging habit score: SOC dwell bands, full/low charges, DC ratio.
+
+    Args:
+        days: Look-back window in days (default: 90)
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info(f"[TOOL] tesla_charging_habits called: days={days}")
+    effective_car_id = _effective_car_id(car_id)
+    try:
+        days = _validate_days(days)
+    except ValueError as e:
+        return f"❌ {e}"
+    return await _cached_result(
+        _vkey("charging_habits", effective_car_id, days),
+        ttl=1800,
+        fn=lambda: _charging_habits_compute(effective_car_id, days),
+    )
+
+
+async def _charging_habits_compute(effective_car_id: int, days: int | None) -> str:
+    cutoff = _cutoff_from_days(days).isoformat()
+    end = _utcnow().isoformat()
+    hourly = await _query_async(
+        """
+        /* v13:habits_hourly_soc */
+        SELECT date_trunc('hour', date) AS hr, AVG(battery_level) AS level
+        FROM positions
+        WHERE car_id = %s AND date >= %s AND date < %s
+          AND battery_level IS NOT NULL
+        GROUP BY 1
+        ORDER BY 1
+        """,
+        (effective_car_id, cutoff, end),
+    )
+    sessions = await _query_async(
+        f"""
+        /* v13:habits_sessions */
+        SELECT id, start_date, end_date, start_battery_level, end_battery_level,
+               charge_energy_added, duration_min, cost
+        FROM charging_processes
+        WHERE car_id = %s AND end_date IS NOT NULL
+          AND start_date >= %s AND start_date < %s
+        ORDER BY start_date DESC
+        {_limit_sql(LIMIT_CHARGING)}
+        """,
+        (effective_car_id, cutoff, end),
+    )
+    dc_map: dict = {}
+    if sessions:
+        ids = [s.get("id") for s in sessions if s.get("id") is not None]
+        if ids:
+            try:
+                dc_rows = await _query_async(
+                    """
+                    /* v13:habits_dc */
+                    SELECT charging_process_id AS session_id,
+                           MAX(charger_power) AS max_kw,
+                           BOOL_OR(fast_charger_present) AS fast
+                    FROM charges
+                    WHERE charging_process_id = ANY(%s)
+                    GROUP BY charging_process_id
+                    """,
+                    (ids,),
+                )
+                dc_map = {
+                    r.get("session_id"): {
+                        "max_kw": r.get("max_kw"),
+                        "fast": bool(r.get("fast") or r.get("fast_charger_present")),
+                    }
+                    for r in dc_rows
+                }
+            except psycopg2.Error as exc:
+                if getattr(exc, "pgcode", None) not in ("42P01", "42703"):
+                    raise
+
+    stats = _calc_charging_habits(hourly, sessions, dc_map, days)
+    if not dc_map:
+        stats["note"] = "Per-sample charges telemetry unavailable; DC ratio omitted."
+    return json.dumps(stats, ensure_ascii=False, indent=2)
+
+
 # -- Entry point ---------------------------------------------------------------
 
 if __name__ == "__main__":
