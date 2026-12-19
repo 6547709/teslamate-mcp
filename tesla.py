@@ -141,7 +141,7 @@ def _get_http_client(timeout: float = 10.0) -> httpx.AsyncClient:
 # Source of truth for this release. Bump this constant when tagging a new
 # release. Overridable at runtime via env (Docker build-arg) or git describe
 # for development checkouts.
-__version__ = "1.3.1"
+__version__ = "1.3.2"
 
 
 def _detect_version() -> str:
@@ -7076,10 +7076,15 @@ def _analyze_charging_curve(rows: list[dict], meta: dict) -> dict:
         grp = buckets[b]
         grp_power = [float(r.get("charger_power")) for _, r in grp
                      if r.get("charger_power") is not None]
-        grp_v = [float(r.get("charger_voltage")) for _, r in grp
-                 if r.get("charger_voltage") is not None]
-        grp_i = [float(r.get("charger_current")) for _, r in grp
-                 if r.get("charger_current") is not None]
+        grp_v = []
+        grp_i = []
+        for _, r in grp:
+            v = r.get("charger_voltage")
+            if v is not None and 50 <= float(v) <= 1000:
+                grp_v.append(float(v))
+            c = r.get("charger_current")
+            if c is not None and float(c) > 0:
+                grp_i.append(float(c))
         grp_soc = [float(r.get("battery_level")) for _, r in grp
                    if r.get("battery_level") is not None]
         last_dt, last_r = grp[-1]
@@ -8799,6 +8804,11 @@ async def _charging_stability_compute(effective_car_id: int, days: int | None) -
     }
     if len(analyzed) > 20:
         result["capped"] = True
+    if not analyzed:
+        result["note"] = (
+            "No AC charging sessions with enough per-sample telemetry "
+            "were found in this period."
+        )
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 

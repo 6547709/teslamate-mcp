@@ -9,6 +9,28 @@
 
 All notable changes are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.2] - 2026-12-19
+
+### 中文
+
+真实数据库 v1.3.1 复测后的补丁版本 —— **0 项数据库改动**。
+
+#### 🐛 修复
+
+- `tesla_charging_curve`：过滤明显不合理的采样电压（TeslaMate 直流快充样本中可能存储 2V 之类占位值）与 0A 电流，避免曲线每桶都显示虚假的 `voltage_v: 2.0` / `current_a: 0.0`；无效时返回 `null`
+- `tesla_charging_stability`：当存在采样行但没有可分析的交流会话时补充 `note` 说明，不再只返回空的 `sessions` 数组
+- 回归测试增至 **367 项，全部通过**
+
+### English
+
+Patch release after re-testing v1.3.1 against a real database — **0 database changes**.
+
+#### 🐛 Fixes
+
+- `tesla_charging_curve`: ignores implausible sample voltage (TeslaMate DC fast-charge rows may store placeholders like 2V) and zero current, so buckets no longer report bogus `voltage_v: 2.0` / `current_a: 0.0`; emits `null` instead
+- `tesla_charging_stability`: adds a `note` when sample rows exist but no analyzable AC session is found, instead of returning an empty `sessions` array with no explanation
+- Regression tests now at **367 checks passing**
+
 ## [1.3.1] - 2026-12-19
 
 ### 中文

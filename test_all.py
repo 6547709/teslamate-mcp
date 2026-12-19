@@ -2433,6 +2433,49 @@ def test_v13_features():
           and any(t.endswith("…") or len(t) < 80 for t in _svg_texts[1:-1]),
           str([(len(t), _tw(t)) for t in _svg_texts]))
 
+    # ---- Real-data retest fixes (v1.3.1 remote verification) ----
+    _curve_bad = tesla._analyze_charging_curve(
+        [
+            {"date": _c0, "battery_level": 20, "charger_power": 50,
+             "charger_voltage": 2, "charger_current": 0,
+             "fast_charger_present": True, "charge_energy_added": 5.0},
+            {"date": _c0 + timedelta(minutes=10), "battery_level": 50,
+             "charger_power": 60, "charger_voltage": 2,
+             "charger_current": 0, "fast_charger_present": True,
+             "charge_energy_added": 20.0},
+        ],
+        _cmeta)
+    check("v1.3 review charging_curve ignores implausible voltage/zero current",
+          bool(_curve_bad["curve"])
+          and all(p["voltage_v"] is None and p["current_a"] is None
+                  for p in _curve_bad["curve"]),
+          str(_curve_bad.get("curve")))
+
+    async def _stab_one_row(sql, params=()):
+        s = " ".join(sql.lower().split())
+        if "v13:stability_sessions" in s:
+            return [{"id": 1, "start_date": _NOW, "end_date": _NOW,
+                     "duration_min": 10, "start_battery_level": 30,
+                     "end_battery_level": 50, "charge_energy_added": 5.0,
+                     "location": "Home"}]
+        if "v13:stability_samples" in s:
+            return [{"charging_process_id": 1, "date": _NOW,
+                     "charger_power": 3.6, "charger_voltage": 230,
+                     "charger_current": 16, "fast_charger_present": False}]
+        return []
+
+    _saved_qa = tesla._query_async
+    try:
+        tesla._query_async = _stab_one_row
+        _stab_short = _json.loads(
+            asyncio.run(tesla._charging_stability_compute(1, 90)))
+    finally:
+        tesla._query_async = _saved_qa
+    check("v1.3 review charging_stability zero analyzed -> note",
+          _stab_short["sessions_analyzed"] == 0
+          and "note" in _stab_short,
+          str(_stab_short))
+
 
 def main():
     test_unit()
