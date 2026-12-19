@@ -121,6 +121,29 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
         ]
     if "/* v13:alerts_vampire */" in s:
         return [{"ts": _NOW - timedelta(days=1), "drain": 12.0, "hours_gap": 10.0}]
+    if "/* v13:drive_positions */" in s:
+        return [
+            {"date": "2026-01-01T10:00:00+00:00", "speed": 100, "power": 50,
+             "elevation": 100, "battery_level": 80, "inside_temp": 20, "outside_temp": 10},
+            {"date": "2026-01-01T10:00:30+00:00", "speed": 80, "power": 30,
+             "elevation": 120, "battery_level": 79, "inside_temp": 20, "outside_temp": 10},
+            {"date": "2026-01-01T10:01:00+00:00", "speed": 70, "power": -30,
+             "elevation": 160, "battery_level": 78, "inside_temp": 20, "outside_temp": 10},
+        ]
+    if "/* v13:drive_battery_heater */" in s:
+        return []
+    if "/* v13:city_footprint */" in s:
+        return [
+            {"city": "Shanghai", "state": "Shanghai", "country": "China",
+             "visits": 10, "first_visit": _NOW - timedelta(days=100),
+             "last_visit": _NOW},
+            {"city": "Beijing", "state": "", "country": "China",
+             "visits": 5, "first_visit": _NOW - timedelta(days=80),
+             "last_visit": _NOW - timedelta(days=2)},
+            {"city": "Hangzhou", "state": "Zhejiang", "country": "China",
+             "visits": 3, "first_visit": _NOW - timedelta(days=50),
+             "last_visit": _NOW - timedelta(days=10)},
+        ]
     # ---- monthly_summary (CTE joining drives + charging + vampire) ---------
     # Must be matched BEFORE the generic "lead(ts)" and "from drives" checks
     # because the joined SQL contains both patterns.
@@ -275,17 +298,6 @@ def _fake_query_one(sql: str, params: tuple = ()):
                 "power_min": -40.0, "start_ideal_range_km": 400.0,
                 "end_ideal_range_km": 390.0, "outside_temp_avg": 18.0,
                 "start_location": "Home", "end_location": "Office"}
-    if "/* v13:drive_positions */" in s:
-        return [
-            {"date": "2026-01-01T10:00:00+00:00", "speed": 100, "power": 50,
-             "elevation": 100, "battery_level": 80, "inside_temp": 20, "outside_temp": 10},
-            {"date": "2026-01-01T10:00:30+00:00", "speed": 80, "power": 30,
-             "elevation": 120, "battery_level": 79, "inside_temp": 20, "outside_temp": 10},
-            {"date": "2026-01-01T10:01:00+00:00", "speed": 70, "power": -30,
-             "elevation": 160, "battery_level": 78, "inside_temp": 20, "outside_temp": 10},
-        ]
-    if "/* v13:drive_battery_heater */" in s:
-        return []
     # health check
     if "select 1 as ok" in s:
         return {"ok": 1, "ts": _NOW, "db": "teslamate"}
@@ -1465,6 +1477,29 @@ def test_v13_features():
         tesla._query, tesla._query_one = _saved_qq, _saved_qq1
     _drv_out = asyncio.run(tesla.tesla_drives(days=30))
     check("v1.3 tesla_drives displays drive id", "#10" in _drv_out, _drv_out[:120])
+
+    # ---- Task 11: tesla_city_footprint ----
+    _cf = _json.loads(asyncio.run(tesla.tesla_city_footprint()))
+    check("v1.3 city_footprint totals exclude empty state",
+          _cf["totals"]["cities"] == 3 and _cf["totals"]["states"] == 2
+          and _cf["totals"]["countries"] == 1,
+          str(_cf.get("totals")))
+    check("v1.3 city_footprint list sorted and formatted",
+          _cf["cities"][0]["city"] == "Shanghai" and _cf["cities"][0]["visits"] == 10
+          and _cf["cities"][0]["first_visit"] is not None)
+    check("v1.3 city_footprint limit=0 -> error",
+          asyncio.run(tesla.tesla_city_footprint(limit=0)).startswith("❌"))
+    _saved_qq, _saved_qq1 = tesla._query, tesla._query_one
+    try:
+        tesla._query = lambda sql, params=(): []
+        tesla._query_one = lambda sql, params=(): None
+        _cf_empty = _json.loads(asyncio.run(tesla.tesla_city_footprint(car_id=88)))
+        check("v1.3 city_footprint empty -> reverse geocode hint",
+              _cf_empty["totals"]["cities"] == 0
+              and "reverse geocod" in _cf_empty.get("note", "").lower(),
+              str(_cf_empty))
+    finally:
+        tesla._query, tesla._query_one = _saved_qq, _saved_qq1
     _lst = _json.loads(asyncio.run(tesla.get_longest_trip_on_single_charge()))
     check("v1.3 get_longest_trip_on_single_charge output preserved",
           _lst["record_distance_km"] == 350.0 and "efficiency_comment" in _lst)

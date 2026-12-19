@@ -8217,6 +8217,94 @@ async def _drive_detail_compute(effective_car_id: int, drive_id: int | None) -> 
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 
+@mcp.tool()
+async def tesla_city_footprint(car_id: int | None = None, limit: int = 100) -> str:
+    """Cities/provinces/countries the car has visited ("lit up" footprint).
+
+    City names come from TeslaMate's reverse-geocoded addresses table.
+    Args:
+        limit: Max cities to return (1-1000, default 100)
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info(f"[TOOL] tesla_city_footprint called: limit={limit}")
+    if not isinstance(limit, int) or limit < 1 or limit > 1000:
+        return "❌ limit must be between 1 and 1000"
+    effective_car_id = _effective_car_id(car_id)
+    return await _cached_result(
+        _vkey("city_footprint", effective_car_id, limit),
+        ttl=3600,
+        fn=lambda: _city_footprint_compute(effective_car_id, limit),
+    )
+
+
+async def _city_footprint_compute(effective_car_id: int, limit: int) -> str:
+    rows = await _query_async(
+        """
+        /* v13:city_footprint */
+        SELECT a.city, a.state, a.country,
+               COUNT(*) AS visits,
+               MIN(v.ts) AS first_visit,
+               MAX(v.ts) AS last_visit
+        FROM (
+            SELECT d.start_address_id AS addr_id, d.start_date AS ts
+            FROM drives d
+            WHERE d.car_id = %s AND d.start_address_id IS NOT NULL
+            UNION ALL
+            SELECT d.end_address_id, COALESCE(d.end_date, d.start_date)
+            FROM drives d
+            WHERE d.car_id = %s AND d.end_address_id IS NOT NULL
+            UNION ALL
+            SELECT cp.address_id, cp.start_date
+            FROM charging_processes cp
+            WHERE cp.car_id = %s AND cp.address_id IS NOT NULL
+        ) v
+        JOIN addresses a ON a.id = v.addr_id
+        WHERE a.city IS NOT NULL AND a.city <> ''
+        GROUP BY a.city, a.state, a.country
+        ORDER BY visits DESC
+        LIMIT %s
+        """,
+        (effective_car_id, effective_car_id, effective_car_id, limit),
+    )
+    city_set, state_set, country_set = set(), set(), set()
+    cities = []
+    for r in rows:
+        city = str(r.get("city") or "").strip()
+        if not city:
+            continue
+        state = str(r.get("state") or "").strip()
+        country = str(r.get("country") or "").strip()
+        city_set.add(city.casefold())
+        if state:
+            state_set.add(state.casefold())
+        if country:
+            country_set.add(country.casefold())
+        cities.append({
+            "city": city,
+            "state": state or None,
+            "country": country or None,
+            "visits": int(r.get("visits") or 0),
+            "first_visit": _fmt_record_date(r.get("first_visit")),
+            "last_visit": _fmt_record_date(r.get("last_visit")),
+        })
+    result = {
+        "car_id": effective_car_id,
+        "totals": {
+            "cities": len(city_set),
+            "states": len(state_set),
+            "countries": len(country_set),
+        },
+        "cities": cities,
+        "capped": len(rows) >= limit,
+    }
+    if not cities:
+        result["note"] = (
+            "No city data found. Enable reverse geocoding in TeslaMate so "
+            "addresses.city is populated."
+        )
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
 # -- Entry point ---------------------------------------------------------------
 
 if __name__ == "__main__":
