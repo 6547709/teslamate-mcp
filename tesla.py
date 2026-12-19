@@ -9245,6 +9245,177 @@ async def _period_insights_compute(
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 
+# -- v1.3 Parking Status -------------------------------------------------------
+
+
+def _classify_parking(
+    latest_pos: dict,
+    last_drive: dict | None,
+    active_charge: dict | None,
+    vehicle_state: str | None,
+    now: datetime,
+    fallback_range_km: float | None = None,
+) -> dict:
+    """Derive a parking/charging/driving snapshot from polled TeslaMate rows."""
+    pos_dt = _coerce_dt(latest_pos.get("date"))
+    position_age_sec = (
+        int(max(0.0, (now - pos_dt).total_seconds())) if pos_dt is not None else None
+    )
+    stale = pos_dt is None or position_age_sec > 300
+    speed = latest_pos.get("speed") or 0
+    is_charging = active_charge is not None
+
+    if is_charging:
+        status = "charging"
+    elif speed > 0 and not stale:
+        status = "driving"
+    elif stale:
+        status = "stale"
+    else:
+        status = "parked"
+
+    parked_since_dt = _coerce_dt(last_drive.get("end_date")) if last_drive else None
+    parked_minutes = (
+        round(max(0.0, (now - parked_since_dt).total_seconds() / 60.0), 1)
+        if parked_since_dt is not None else None
+    )
+    parked_hours = (
+        round(parked_minutes / 60.0, 1) if parked_minutes is not None else None
+    )
+
+    battery_pct = latest_pos.get("battery_level")
+    ideal_km = latest_pos.get("ideal_battery_range_km")
+    if ideal_km is not None and ideal_km > 0:
+        range_km = round(float(ideal_km), 1)
+    elif battery_pct is not None and fallback_range_km:
+        range_km = round(fallback_range_km * battery_pct / 100.0, 1)
+    else:
+        range_km = None
+
+    charging_detail = None
+    if active_charge:
+        start_dt = _coerce_dt(active_charge.get("start_date"))
+        elapsed = (
+            round(max(0.0, (now - start_dt).total_seconds() / 60.0), 1)
+            if start_dt is not None else None
+        )
+        charging_detail = {
+            "charge_id": active_charge.get("id"),
+            "started_at": start_dt.isoformat() if start_dt else None,
+            "elapsed_minutes": elapsed,
+            "energy_added_kwh": active_charge.get("charge_energy_added"),
+            "start_battery_pct": active_charge.get("start_battery_level"),
+            "battery_pct": battery_pct,
+        }
+
+    return {
+        "status": status,
+        "parked_since": parked_since_dt.isoformat() if parked_since_dt else None,
+        "parked_minutes": parked_minutes,
+        "parked_hours": parked_hours,
+        "location": last_drive.get("end_location") if last_drive else None,
+        "latitude": latest_pos.get("latitude"),
+        "longitude": latest_pos.get("longitude"),
+        "near_geofence": None,
+        "battery_pct": battery_pct,
+        "range_km": range_km,
+        "climate_on": bool(latest_pos.get("is_climate_on")),
+        "vehicle_state": vehicle_state,
+        "is_charging": is_charging,
+        "charging_detail": charging_detail,
+        "position_age_sec": position_age_sec,
+        "stale": stale,
+    }
+
+
+@mcp.tool()
+async def tesla_parking_status(car_id: int | None = None) -> str:
+    """Current parking/charging/driving status, parked duration and location.
+
+    Args:
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info("[TOOL] tesla_parking_status called")
+    effective_car_id = _effective_car_id(car_id)
+    return await _cached_result(
+        _vkey("parking_status", effective_car_id),
+        ttl=60,
+        fn=lambda: _parking_status_compute(effective_car_id),
+    )
+
+
+async def _parking_status_compute(effective_car_id: int) -> str:
+    note = "数据来自 TeslaMate 轮询，非实时。"
+    latest_pos = await _query_one_async(
+        """
+        /* v13:parking_position */
+        SELECT date, latitude, longitude, battery_level, ideal_battery_range_km,
+               speed, is_climate_on, outside_temp
+        FROM positions
+        WHERE car_id = %s
+        ORDER BY id DESC LIMIT 1
+        """,
+        (effective_car_id,),
+    )
+    if not latest_pos:
+        return json.dumps({
+            "status": "unknown",
+            "message": "No position data found. Is TeslaMate running?",
+            "note": note,
+        }, ensure_ascii=False, indent=2)
+
+    last_drive = await _query_one_async(
+        """
+        /* v13:parking_last_drive */
+        SELECT d.end_date, d.end_address_id,
+               ea.display_name AS end_location, d.distance
+        FROM drives d
+        LEFT JOIN addresses ea ON d.end_address_id = ea.id
+        WHERE d.car_id = %s AND d.end_date IS NOT NULL
+        ORDER BY d.end_date DESC LIMIT 1
+        """,
+        (effective_car_id,),
+    )
+    active_charge = await _query_one_async(
+        """
+        /* v13:parking_active_charge */
+        SELECT id, start_date, charge_energy_added,
+               start_battery_level, end_battery_level
+        FROM charging_processes
+        WHERE car_id = %s AND end_date IS NULL
+          AND start_date > NOW() - INTERVAL '48 hours'
+        ORDER BY start_date DESC LIMIT 1
+        """,
+        (effective_car_id,),
+    )
+    state_row = await _query_one_async(
+        """
+        /* v13:parking_state */
+        SELECT state FROM states
+        WHERE car_id = %s
+        ORDER BY id DESC LIMIT 1
+        """,
+        (effective_car_id,),
+    )
+    vehicle_state = state_row.get("state") if state_row else None
+
+    result = _classify_parking(
+        latest_pos, last_drive, active_charge, vehicle_state, _utcnow(),
+        fallback_range_km=_get_car_config(effective_car_id)["range_km"],
+    )
+
+    lat = result.get("latitude")
+    lon = result.get("longitude")
+    if lat is not None and lon is not None:
+        try:
+            result["near_geofence"] = await asyncio.to_thread(_find_nearby_geofence, lat, lon)
+        except (psycopg2.Error, ValueError, KeyError, AttributeError):
+            _log.debug("[TOOL] geofence lookup failed for tesla_parking_status", exc_info=True)
+
+    result["note"] = note
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
 # -- Entry point ---------------------------------------------------------------
 
 if __name__ == "__main__":

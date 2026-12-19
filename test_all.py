@@ -367,6 +367,18 @@ def _fake_query_one(sql: str, params: tuple = ()):
                 "power_min": -40.0, "start_ideal_range_km": 400.0,
                 "end_ideal_range_km": 390.0, "outside_temp_avg": 18.0,
                 "start_location": "Home", "end_location": "Office"}
+    if "/* v13:parking_position */" in s:
+        return {"date": _NOW - timedelta(minutes=1), "latitude": 31.23,
+                "longitude": 121.47, "battery_level": 65,
+                "ideal_battery_range_km": 300.0, "speed": 0,
+                "is_climate_on": False, "outside_temp": 15.0}
+    if "/* v13:parking_last_drive */" in s:
+        return {"end_date": _NOW - timedelta(hours=2), "end_address_id": 5,
+                "end_location": "Home", "distance": 20.0}
+    if "/* v13:parking_active_charge */" in s:
+        return None
+    if "/* v13:parking_state */" in s:
+        return {"state": "asleep"}
     # health check
     if "select 1 as ok" in s:
         return {"ok": 1, "ts": _NOW, "db": "teslamate"}
@@ -1762,6 +1774,50 @@ def test_v13_features():
         tesla._utcnow = _saved_now
     check("v1.3 period_insights invalid period -> error",
           asyncio.run(tesla.tesla_period_insights(period="day")).startswith("❌"))
+
+    # ---- Task 16: tesla_parking_status ----
+    _pnow = datetime(2026, 1, 7, 12, 0, tzinfo=timezone.utc)
+    _ppos = {"date": (_pnow - timedelta(minutes=1)).isoformat(), "speed": 0,
+             "latitude": 31.2, "longitude": 121.4, "battery_level": 65,
+             "ideal_battery_range_km": 300.0, "is_climate_on": False}
+    _pld = {"end_date": (_pnow - timedelta(hours=2)).isoformat(),
+            "end_location": "Home", "distance": 20.0}
+    _pa = tesla._classify_parking(_ppos, _pld, None, "asleep", _pnow)
+    check("v1.3 parking classify parked 2h",
+          _pa["status"] == "parked" and abs(_pa["parked_hours"] - 2.0) < 0.05,
+          str({k: _pa.get(k) for k in ("status", "parked_hours")}))
+    _pb = tesla._classify_parking({**_ppos, "speed": 50}, _pld, None, "online", _pnow)
+    check("v1.3 parking classify driving", _pb["status"] == "driving", str(_pb.get("status")))
+    _pc = tesla._classify_parking(
+        _ppos, _pld,
+        {"id": 7, "start_date": (_pnow - timedelta(minutes=10)).isoformat(),
+         "charge_energy_added": 5.0, "start_battery_level": 50},
+        "online", _pnow)
+    check("v1.3 parking classify charging",
+          _pc["status"] == "charging" and _pc["is_charging"] is True,
+          str(_pc.get("status")))
+    _pd_none = tesla._classify_parking(_ppos, None, None, None, _pnow)
+    check("v1.3 parking classify no last drive -> parked_minutes None",
+          _pd_none["parked_minutes"] is None and _pd_none["parked_since"] is None)
+    _pe = tesla._classify_parking(
+        {**_ppos, "date": (_pnow - timedelta(hours=1)).isoformat()},
+        _pld, None, "asleep", _pnow)
+    check("v1.3 parking classify stale position",
+          _pe["status"] == "stale" and _pe["position_age_sec"] == 3600,
+          str((_pe.get("status"), _pe.get("position_age_sec"))))
+    _pkt = _json.loads(asyncio.run(tesla.tesla_parking_status()))
+    check("v1.3 parking_status tool parked snapshot",
+          _pkt["status"] == "parked" and _pkt["battery_pct"] == 65
+          and "note" in _pkt, str(_pkt)[:200])
+    _saved_qq1 = tesla._query_one
+    try:
+        tesla._query_one = lambda sql, params=(): None
+        _pk_empty = _json.loads(asyncio.run(tesla.tesla_parking_status(car_id=999)))
+        check("v1.3 parking_status no position -> friendly JSON",
+              _pk_empty.get("status") == "unknown" and "note" in _pk_empty,
+              str(_pk_empty)[:200])
+    finally:
+        tesla._query_one = _saved_qq1
 
 
 def main():
