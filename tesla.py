@@ -141,7 +141,7 @@ def _get_http_client(timeout: float = 10.0) -> httpx.AsyncClient:
 # Source of truth for this release. Bump this constant when tagging a new
 # release. Overridable at runtime via env (Docker build-arg) or git describe
 # for development checkouts.
-__version__ = "1.3.2"
+__version__ = "1.3.3"
 
 
 def _detect_version() -> str:
@@ -8055,8 +8055,8 @@ def _analyze_drive_positions(rows: list[dict], drive: dict, kwh_per_km: float,
             parsed.append((dt, r))
     parsed.sort(key=lambda x: x[0])
 
-    energy = _drive_kwh(drive, kwh_per_km)
     dist = float(drive.get("distance") or 0)
+    energy = _drive_kwh(drive, kwh_per_km) if dist >= 0.1 else None
     wh_per_km = round(energy * 1000.0 / dist, 1) if energy is not None and dist > 0 else None
 
     if not parsed:
@@ -10504,10 +10504,11 @@ def _share_card_content(
         ]
         energy_kwh = data.get("energy_estimated_kwh")
         dist = d.get("distance_km")
-        if energy_kwh is not None and dist:
-            lines.append(f"能耗：{_format_efficiency(float(energy_kwh), float(dist))}")
-        elif data.get("wh_per_km") is not None:
-            lines.append(f"能耗：{data['wh_per_km']} Wh/km")
+        if dist is not None and float(dist) > 0:
+            if energy_kwh is not None:
+                lines.append(f"能耗：{_format_efficiency(float(energy_kwh), float(dist))}")
+            elif data.get("wh_per_km") is not None:
+                lines.append(f"能耗：{data['wh_per_km']} Wh/km")
         lines.append(f"车外温度：{_card_temp(d.get('outside_temp_avg_c'))}")
         if d.get("speed_max_kmh") is not None:
             lines.append(f"最高时速：{_card_speed(d.get('speed_max_kmh'))}")

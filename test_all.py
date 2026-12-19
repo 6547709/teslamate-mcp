@@ -2475,6 +2475,23 @@ def test_v13_features():
           _stab_short["sessions_analyzed"] == 0
           and "note" in _stab_short,
           str(_stab_short))
+    _dd_tiny = tesla._analyze_drive_positions(
+        [], {"distance": 0.01, "start_ideal_range_km": 400.0,
+             "end_ideal_range_km": 399.0}, 0.1458, 200)
+    check("v1.3 review drive_detail micro drive -> energy None",
+          _dd_tiny["energy_estimated_kwh"] is None
+          and _dd_tiny["wh_per_km"] is None,
+          str({k: _dd_tiny.get(k) for k in ("energy_estimated_kwh", "wh_per_km")}))
+    _card_tiny = tesla._render_share_markdown(
+        "drive",
+        {"drive": {"start": "2026-01-01 10:00", "start_location": "A",
+                   "end_location": "B", "distance_km": 0.0,
+                   "duration_min": 2},
+         "energy_estimated_kwh": 0.06, "wh_per_km": 4597.6},
+        False)
+    check("v1.3 review drive share card 0.0 km omits absurd efficiency",
+          "4597.6" not in _card_tiny and "能耗：" not in _card_tiny,
+          _card_tiny)
 
 
 def main():

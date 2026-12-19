@@ -15,6 +15,8 @@ A Model Context Protocol (MCP) server providing Tesla vehicle analytics through 
 > **v1.3.1 patch (2026-12-19)**: after real-database testing, fixed `charges` column names that made charging curve/stability report telemetry unavailable, annual share card showing `0.0 Wh/km` without energy config, period comparison rendering null energy as `0`, SVG long-text overflow, route comparison same-address micro-trip flooding, and bogus GPS elevation records.
 >
 > **v1.3.2 patch (2026-12-19)**: charging curve ignores placeholder voltage and zero current (reports `null` instead), and stability now explains when no analyzable AC sessions exist.
+>
+> **v1.3.3 patch (2026-12-19)**: micro drives under 0.1 km no longer show absurd energy estimates.
 
 ### 🆕 19 new tools
 
@@ -39,7 +41,7 @@ A Model Context Protocol (MCP) server providing Tesla vehicle analytics through 
 ### 🔄 Deploy
 
 ```bash
-docker pull ghcr.io/6547709/teslamate-mcp:1.3.2   # or :latest
+docker pull ghcr.io/6547709/teslamate-mcp:1.3.3   # or :latest
 ```
 
 ---

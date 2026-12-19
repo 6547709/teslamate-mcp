@@ -9,6 +9,28 @@
 
 All notable changes are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.3] - 2026-12-19
+
+### 中文
+
+启用车辆能耗参数后的补充修复 —— **0 项数据库改动**。
+
+#### 🐛 修复
+
+- `tesla_drive_detail`：不足 0.1 km 的微行程不再返回无意义的 `energy_estimated_kwh` / `wh_per_km`（返回 `null`），避免显示数千 Wh/km
+- `generate_share_card` drive 卡：里程为 0.0 km 时不再显示离谱能耗估算
+- 回归测试增至 **369 项，全部通过**
+
+### English
+
+Follow-up fixes after enabling car energy config — **0 database changes**.
+
+#### 🐛 Fixes
+
+- `tesla_drive_detail`: micro drives under 0.1 km no longer emit meaningless `energy_estimated_kwh` / `wh_per_km` values (now `null`), avoiding multi-thousand Wh/km figures
+- `generate_share_card` drive card: 0.0 km drives no longer show absurd energy estimates
+- Regression tests now at **369 checks passing**
+
 ## [1.3.2] - 2026-12-19
 
 ### 中文
