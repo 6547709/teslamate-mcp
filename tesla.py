@@ -6551,7 +6551,7 @@ async def tesla_annual_review(year: int | None = None, car_id: int | None = None
     )
 
 
-async def _annual_review_compute(effective_car_id: int, year: int) -> str:
+async def _annual_review_data(effective_car_id: int, year: int) -> dict:
     start, end = _year_bounds_tz(year)
     start_iso, end_iso = start.isoformat(), end.isoformat()
     now_year = _utcnow().astimezone(USER_TZ).year
@@ -6703,11 +6703,11 @@ async def _annual_review_compute(effective_car_id: int, year: int) -> str:
         soc_weighted_end += float(r.get("avg_end_soc") or 0) * sessions
 
     if total_km == 0 and charge_sessions == 0:
-        return json.dumps({
+        return {
             "year": year,
             "in_progress": in_progress,
             "note": f"No driving or charging data recorded in {year}.",
-        }, ensure_ascii=False, indent=2)
+        }
 
     monthly_out = []
     for m in range(1, 13):
@@ -6800,7 +6800,12 @@ async def _annual_review_compute(effective_car_id: int, year: int) -> str:
         "comparison_prev_year": comparison,
         "share_card_markdown": share_card,
     }
-    return json.dumps(result, ensure_ascii=False, indent=2)
+    return result
+
+
+async def _annual_review_compute(effective_car_id: int, year: int) -> str:
+    data = await _annual_review_data(effective_car_id, year)
+    return json.dumps(data, ensure_ascii=False, indent=2)
 
 
 def _coerce_date(raw) -> date:
@@ -7158,8 +7163,8 @@ def _charge_summary(m: dict | None) -> dict | None:
     }
 
 
-async def _charging_curve_compute(effective_car_id: int, charge_id: int | None,
-                                   compare_count: int) -> str:
+async def _charging_curve_data(effective_car_id: int, charge_id: int | None,
+                               compare_count: int) -> dict | None:
     meta = await _query_one_async(
         """
         /* v13:curve_meta */
@@ -7178,7 +7183,7 @@ async def _charging_curve_compute(effective_car_id: int, charge_id: int | None,
         (effective_car_id, charge_id, charge_id),
     )
     if not meta:
-        return f"❌ Charging session {charge_id} not found for this car."
+        return None
 
     async def _fetch_samples(cid: int) -> list[dict] | None:
         try:
@@ -7203,13 +7208,13 @@ async def _charging_curve_compute(effective_car_id: int, charge_id: int | None,
     samples = await _fetch_samples(meta["id"])
     summary = _charge_summary(meta)
     if samples is None:
-        return json.dumps({
+        return {
             "charge": summary,
             "per_sample_telemetry_available": False,
             "peak_power_kw": None, "avg_power_kw": None, "taper_soc": None,
             "time_10_80_min": None, "is_dc": None, "curve": [], "comparison": [],
             "note": "TeslaMate per-sample charges telemetry is unavailable in this database.",
-        }, ensure_ascii=False, indent=2)
+        }
 
     analysis = _analyze_charging_curve(samples, meta)
     result = {
@@ -7264,7 +7269,15 @@ async def _charging_curve_compute(effective_car_id: int, charge_id: int | None,
                 "taper_soc": can["taper_soc"],
                 "delta_peak_kw": delta_peak,
             })
-    return json.dumps(result, ensure_ascii=False, indent=2)
+    return result
+
+
+async def _charging_curve_compute(effective_car_id: int, charge_id: int | None,
+                                   compare_count: int) -> str:
+    data = await _charging_curve_data(effective_car_id, charge_id, compare_count)
+    if data is None:
+        return f"❌ Charging session {charge_id} not found for this car."
+    return json.dumps(data, ensure_ascii=False, indent=2)
 
 
 def _calc_real_range(rows: list[dict], car_cfg: dict) -> dict:
@@ -7840,7 +7853,7 @@ async def tesla_records_book(year: int | None = None, car_id: int | None = None)
     )
 
 
-async def _records_book_compute(effective_car_id: int, year: int | None) -> str:
+async def _records_book_data(effective_car_id: int, year: int | None) -> dict:
     if year is not None:
         start, end = _year_bounds_tz(year)
         start_iso, end_iso = start.isoformat(), end.isoformat()
@@ -7993,7 +8006,12 @@ async def _records_book_compute(effective_car_id: int, year: int | None) -> str:
     }
     if all(r["value"] is None for r in records):
         result["note"] = "No records found — no driving or charging data."
-    return json.dumps(result, ensure_ascii=False, indent=2)
+    return result
+
+
+async def _records_book_compute(effective_car_id: int, year: int | None) -> str:
+    data = await _records_book_data(effective_car_id, year)
+    return json.dumps(data, ensure_ascii=False, indent=2)
 
 
 def _analyze_drive_positions(rows: list[dict], drive: dict, kwh_per_km: float,
@@ -8131,7 +8149,7 @@ async def tesla_drive_detail(drive_id: int | None = None, car_id: int | None = N
     )
 
 
-async def _drive_detail_compute(effective_car_id: int, drive_id: int | None) -> str:
+async def _drive_detail_data(effective_car_id: int, drive_id: int | None) -> dict | None:
     meta = await _query_one_async(
         """
         /* v13:drive_meta */
@@ -8151,7 +8169,7 @@ async def _drive_detail_compute(effective_car_id: int, drive_id: int | None) -> 
         (effective_car_id, drive_id, drive_id),
     )
     if not meta:
-        return f"❌ Drive {drive_id} not found for this car."
+        return None
 
     start_dt = _coerce_dt(meta.get("start_date"))
     end_dt = _coerce_dt(meta.get("end_date"))
@@ -8214,7 +8232,14 @@ async def _drive_detail_compute(effective_car_id: int, drive_id: int | None) -> 
     result = {"drive": drive_info, **stats}
     if stats.get("battery_heater_min") is None:
         result["battery_heater_note"] = "battery_heater telemetry unavailable or no heater activity"
-    return json.dumps(result, ensure_ascii=False, indent=2)
+    return result
+
+
+async def _drive_detail_compute(effective_car_id: int, drive_id: int | None) -> str:
+    data = await _drive_detail_data(effective_car_id, drive_id)
+    if data is None:
+        return f"❌ Drive {drive_id} not found for this car."
+    return json.dumps(data, ensure_ascii=False, indent=2)
 
 
 @mcp.tool()
@@ -8237,7 +8262,7 @@ async def tesla_city_footprint(car_id: int | None = None, limit: int = 100) -> s
     )
 
 
-async def _city_footprint_compute(effective_car_id: int, limit: int) -> str:
+async def _city_footprint_data(effective_car_id: int, limit: int) -> dict:
     rows = await _query_async(
         """
         /* v13:city_footprint */
@@ -8302,7 +8327,12 @@ async def _city_footprint_compute(effective_car_id: int, limit: int) -> str:
             "No city data found. Enable reverse geocoding in TeslaMate so "
             "addresses.city is populated."
         )
-    return json.dumps(result, ensure_ascii=False, indent=2)
+    return result
+
+
+async def _city_footprint_compute(effective_car_id: int, limit: int) -> str:
+    data = await _city_footprint_data(effective_car_id, limit)
+    return json.dumps(data, ensure_ascii=False, indent=2)
 
 
 def _calc_charging_habits(hourly_rows: list[dict], sessions: list[dict],
@@ -10225,6 +10255,394 @@ async def _trip_stitch_compute(
     if total_found == 0:
         result["message"] = "No trips matched the filter criteria."
     return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+# -- v1.3 Share Cards ----------------------------------------------------------
+
+
+async def _monthly_card_data(effective_car_id: int, year: int, month: int) -> dict:
+    """Monthly summary for share cards (same scoring basis as monthly report)."""
+    start = datetime(year, month, 1, tzinfo=USER_TZ).astimezone(timezone.utc)
+    if month == 12:
+        end = datetime(year + 1, 1, 1, tzinfo=USER_TZ).astimezone(timezone.utc)
+    else:
+        end = datetime(year, month + 1, 1, tzinfo=USER_TZ).astimezone(timezone.utc)
+    start_iso, end_iso = start.isoformat(), end.isoformat()
+    kwh_per_km = _get_car_config(effective_car_id)["kwh_per_km"]
+
+    drive_rows = await _query_async(
+        """
+        /* v13:monthly_card_drives */
+        SELECT COUNT(*) AS trip_count,
+               COALESCE(SUM(distance), 0) AS total_km,
+               COALESCE(SUM(duration_min), 0) AS total_min,
+               COALESCE(MAX(speed_max), 0) AS max_speed_kmh,
+               COALESCE(SUM(GREATEST(start_ideal_range_km - end_ideal_range_km, 0) * %s)
+                        FILTER (WHERE start_ideal_range_km IS NOT NULL
+                                  AND end_ideal_range_km IS NOT NULL), 0) AS est_kwh
+        FROM drives
+        WHERE car_id = %s AND start_date >= %s AND start_date < %s
+        """,
+        (kwh_per_km, effective_car_id, start_iso, end_iso),
+    )
+    charge_rows = await _query_async(
+        """
+        /* v13:monthly_card_charging */
+        SELECT COUNT(*) AS charge_count,
+               COALESCE(SUM(charge_energy_added), 0) AS total_kwh,
+               COALESCE(SUM(cost), 0) AS total_cost
+        FROM charging_processes
+        WHERE car_id = %s AND end_date IS NOT NULL
+          AND start_date >= %s AND start_date < %s
+        """,
+        (effective_car_id, start_iso, end_iso),
+    )
+    vampire_rows = await _query_async(
+        f"""
+        /* v13:monthly_card_vampire */
+        WITH events AS ({_VAMPIRE_EVENTS_CTE}),
+        ordered AS ({_VAMPIRE_ORDERED_CTE})
+        SELECT (battery_level - next_battery_level) AS drain,
+               EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 AS hours_gap
+        FROM ordered
+        WHERE kind = 'drive_end'
+          AND next_kind IN ('drive_start', 'charge_start')
+          AND next_ts IS NOT NULL
+          AND ts >= %s AND ts < %s
+          AND (battery_level - next_battery_level) > 0
+          AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 >= %s
+          AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 <= %s
+        """,
+        (effective_car_id, effective_car_id, effective_car_id,
+         start_iso, end_iso, VAMPIRE_MIN_HOURS, VAMPIRE_MAX_HOURS),
+    )
+    drive_r = drive_rows[0] if drive_rows else {}
+    charge_r = charge_rows[0] if charge_rows else {}
+
+    trip_count = int(drive_r.get("trip_count") or 0)
+    total_km = float(drive_r.get("total_km") or 0)
+    total_min = float(drive_r.get("total_min") or 0)
+    max_speed = float(drive_r.get("max_speed_kmh") or 0)
+    est_kwh = float(drive_r.get("est_kwh") or 0)
+    charge_count = int(charge_r.get("charge_count") or 0)
+    total_kwh = float(charge_r.get("total_kwh") or 0)
+    total_cost = float(charge_r.get("total_cost") or 0)
+
+    kwh_estimated = False
+    if total_kwh == 0 and total_km > 0:
+        total_kwh = est_kwh
+        kwh_estimated = True
+    cost_estimated = False
+    if total_cost == 0 and total_kwh > 0:
+        total_cost = round(total_kwh * ELECTRICITY_RATE_RMB, 2)
+        cost_estimated = True
+
+    wh_per_km = round(total_kwh * 1000 / total_km, 1) if total_km > 0 else 0.0
+    vampire_penalty = 0
+    if vampire_rows:
+        total_drain = sum(float(r.get("drain") or 0) for r in vampire_rows)
+        if total_drain > 15:
+            vampire_penalty = 2
+    eff_penalty = max(0, int((wh_per_km - 150) / 10))
+    speed_penalty = 2 if max_speed > 130 else 0
+    score = max(0, min(100, 100 - eff_penalty - speed_penalty - vampire_penalty))
+    if score >= 95:
+        comment = "温柔如水的黄金右脚，堪称完美司机"
+    elif score >= 85:
+        comment = "省电小能手，继续保持哦"
+    elif score >= 70:
+        comment = "日常通勤表现良好，偶尔小飙一下"
+    elif score >= 50:
+        comment = "驾驶习惯偏激烈，建议佛系一点"
+    else:
+        comment = "随时准备起飞的火箭领航员，已脱离地球引力"
+
+    return {
+        "year": year,
+        "month": month,
+        "label": f"{year}-{month:02d}",
+        "km": round(total_km, 1),
+        "trips": trip_count,
+        "kwh": round(total_kwh, 1),
+        "cost": round(total_cost, 2),
+        "wh_per_km": wh_per_km,
+        "score": score,
+        "comment": comment,
+        "duration_hours": round(total_min / 60.0, 1),
+        "charge_count": charge_count,
+        "kwh_estimated": kwh_estimated,
+        "cost_estimated": cost_estimated,
+    }
+
+
+def _card_distance(km) -> str:
+    if km is None:
+        return "N/A"
+    return _format_distance(float(km))
+
+
+def _card_temp(c) -> str:
+    if c is None:
+        return "N/A"
+    return f"{round(c)}°C" if USE_METRIC_UNITS else f"{_c_to_f(c)}°F"
+
+
+def _card_speed(kmh) -> str:
+    if kmh is None:
+        return "N/A"
+    if USE_METRIC_UNITS:
+        return f"{round(kmh)} km/h"
+    return f"{round(kmh * 0.621371)} mph"
+
+
+def _card_cost(value) -> str:
+    v = float(value or 0)
+    return f"¥{v:.2f}" if USE_METRIC_UNITS else f"${v:.2f}"
+
+
+def _share_card_content(
+    card_type: str, data: dict, hide_endpoint: bool
+) -> tuple[str, list[str]]:
+    """Build (title, lines) for a share card; shared by Markdown and SVG."""
+    if card_type == "drive":
+        d = data.get("drive") or {}
+        start_loc = d.get("start_location") or "?"
+        end_loc = "终点已隐藏" if hide_endpoint else (d.get("end_location") or "?")
+        lines = [
+            f"日期：{d.get('start') or 'N/A'}",
+            f"路线：{start_loc} → {end_loc}",
+            f"距离：{_card_distance(d.get('distance_km'))}",
+            f"时长：{d.get('duration_min') if d.get('duration_min') is not None else 'N/A'} 分钟",
+        ]
+        energy_kwh = data.get("energy_estimated_kwh")
+        dist = d.get("distance_km")
+        if energy_kwh is not None and dist:
+            lines.append(f"能耗：{_format_efficiency(float(energy_kwh), float(dist))}")
+        elif data.get("wh_per_km") is not None:
+            lines.append(f"能耗：{data['wh_per_km']} Wh/km")
+        lines.append(f"车外温度：{_card_temp(d.get('outside_temp_avg_c'))}")
+        if d.get("speed_max_kmh") is not None:
+            lines.append(f"最高时速：{_card_speed(d.get('speed_max_kmh'))}")
+        if data.get("elevation_gain_m") is not None or data.get("elevation_loss_m") is not None:
+            gain = data.get("elevation_gain_m") or 0
+            loss = data.get("elevation_loss_m") or 0
+            lines.append(f"海拔爬升/下降：{gain} m / {loss} m")
+        if data.get("max_regen_kw"):
+            lines.append(f"最大动能回收：{data['max_regen_kw']} kW")
+        return "🚗 行程分享", lines
+
+    if card_type == "annual":
+        if "summary" not in data:
+            return "📅 年度回顾", [data.get("note") or "No data."]
+        s = data.get("summary") or {}
+        ex = data.get("extremes") or {}
+        year = data.get("year")
+        title = f"📅 我的 {year} 年度回顾"
+        lines = [
+            f"总行驶：{_card_distance(s.get('total_km'))} · {s.get('trips', 0)} 次行程 · "
+            f"{s.get('active_days', 0)} 个活跃日",
+            f"平均能耗：{_format_efficiency(float(s.get('drive_kwh') or 0), float(s.get('total_km') or 0))}",
+            f"充电：{s.get('charge_sessions', 0)} 次 · {s.get('charge_kwh', 0)} kWh · "
+            f"{_card_cost(s.get('charge_cost'))}",
+        ]
+        if ex.get("longest_drive_km") is not None:
+            lines.append(f"单次最远：{_card_distance(ex['longest_drive_km'])}")
+        lines.append(
+            f"最冷 / 最热出行：{_card_temp(ex.get('coldest_drive_c'))} / "
+            f"{_card_temp(ex.get('hottest_drive_c'))}"
+        )
+        tops = data.get("top_destinations") or []
+        if tops:
+            if hide_endpoint:
+                lines.append("Top 地点：地点已隐藏")
+            else:
+                lines.append("Top 地点：" + "、".join(
+                    f"{t.get('name')} ({t.get('visits')})" for t in tops[:3]))
+        return title, lines
+
+    if card_type == "monthly":
+        label = data.get("label") or f"{data.get('year')}-{int(data.get('month') or 1):02d}"
+        lines = [
+            f"里程：{_card_distance(data.get('km'))} · {data.get('trips', 0)} 次行程",
+            f"充电：{data.get('kwh', 0)} kWh · {_card_cost(data.get('cost'))}",
+            f"平均能耗：{_format_efficiency(float(data.get('kwh') or 0), float(data.get('km') or 0))}",
+            f"综合评分：{data.get('score')}/100",
+        ]
+        if data.get("comment"):
+            lines.append(f"点评：{data['comment']}")
+        return f"📊 {label} 月度报告", lines
+
+    if card_type == "charge":
+        c = data.get("charge") or {}
+        loc = "位置已隐藏" if hide_endpoint else (c.get("location") or "Unknown")
+        lines = [
+            f"时间：{c.get('date') or 'N/A'}",
+            f"地点：{loc}",
+            f"SOC：{c.get('start_soc')}% → {c.get('end_soc')}%",
+            f"充入：{c.get('kwh_added', 0)} kWh",
+        ]
+        if data.get("peak_power_kw") is not None:
+            lines.append(f"峰值功率：{data['peak_power_kw']} kW")
+        if data.get("time_10_80_min") is not None:
+            lines.append(f"10-80% 用时：{data['time_10_80_min']} 分钟")
+        if c.get("cost") is not None:
+            lines.append(f"费用：{_card_cost(c.get('cost'))}")
+        return "⚡ 充电分享", lines
+
+    if card_type == "city":
+        totals = data.get("totals") or {}
+        lines = [
+            f"点亮城市：{totals.get('cities', 0)} · 省份：{totals.get('states', 0)} · "
+            f"国家：{totals.get('countries', 0)}"
+        ]
+        cities = data.get("cities") or []
+        if cities:
+            if hide_endpoint:
+                lines.append("Top 城市：地点已隐藏")
+            else:
+                lines.append("Top 城市：" + "、".join(
+                    f"{c.get('city')} ({c.get('visits')})" for c in cities[:5]))
+        return "🌍 城市足迹", lines
+
+    # records
+    records = [r for r in (data.get("records") or []) if r.get("value") is not None][:6]
+    lines = []
+    for r in records:
+        unit = r.get("unit") or ""
+        val = r.get("value")
+        if unit == "km":
+            val_str = _card_distance(val)
+        elif unit == "°C":
+            val_str = _card_temp(val)
+        elif unit == "km/h":
+            val_str = _card_speed(val)
+        elif unit == "m":
+            val_str = f"{val} m" if USE_METRIC_UNITS else f"{round(float(val) * 3.28084)} ft"
+        else:
+            val_str = f"{val} {unit}".strip()
+        suffix = f"（{r.get('date')}）" if r.get("date") else ""
+        lines.append(f"{r.get('title')}：{val_str}{suffix}")
+    if not lines:
+        lines.append(data.get("note") or "No records.")
+    return f"🏆 名人堂 ({data.get('period') or 'all_time'})", lines
+
+
+def _render_share_markdown(card_type: str, data: dict, hide_endpoint: bool) -> str:
+    title, lines = _share_card_content(card_type, data, hide_endpoint)
+    parts = [f"# {title}", ""]
+    parts.extend(f"- {ln}" for ln in lines)
+    parts.extend(["", "*Generated by TeslaMate MCP*"])
+    return "\n".join(parts)
+
+
+def _render_share_svg(card_type: str, data: dict, hide_endpoint: bool) -> str:
+    title, lines = _share_card_content(card_type, data, hide_endpoint)
+    parts = [
+        '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="800" '
+        'viewBox="0 0 600 800">',
+        '<rect width="600" height="800" rx="24" fill="#0f172a"/>',
+        '<rect x="24" y="24" width="552" height="752" rx="18" fill="#111c33" '
+        'stroke="#334155" stroke-width="2"/>',
+        f'<text x="48" y="96" font-family="Helvetica, Arial, sans-serif" '
+        f'font-size="32" font-weight="700" fill="#f8fafc">{_escape_xml(title)}</text>',
+    ]
+    y = 160
+    for ln in lines[:10]:
+        parts.append(
+            f'<text x="48" y="{y}" font-family="Helvetica, Arial, sans-serif" '
+            f'font-size="20" fill="#cbd5e1">{_escape_xml(ln)}</text>'
+        )
+        y += 44
+    parts.append(
+        '<text x="48" y="744" font-family="Helvetica, Arial, sans-serif" '
+        'font-size="14" fill="#64748b">Generated by TeslaMate MCP</text>'
+    )
+    parts.append("</svg>")
+    return "\n".join(parts)
+
+
+@mcp.tool()
+async def generate_share_card(
+    card_type: str = "drive",
+    format: str = "markdown",
+    year: int | None = None,
+    month: str | None = None,
+    drive_id: int | None = None,
+    charge_id: int | None = None,
+    hide_endpoint: bool = False,
+    car_id: int | None = None,
+) -> str:
+    """Render a shareable Markdown or SVG card from existing analytics data.
+
+    Args:
+        card_type: One of drive, annual, monthly, charge, city, records
+        format: "markdown" or "svg"
+        year: Calendar year (annual, records) or fallback year for monthly
+        month: "YYYY-MM" for monthly cards
+        drive_id: Drive ID for drive card (default: latest drive)
+        charge_id: Charging session ID for charge card (default: latest)
+        hide_endpoint: Hide destination names/locations in the card
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info(f"[TOOL] generate_share_card called: card_type={card_type} format={format}")
+    allowed_types = ("drive", "annual", "monthly", "charge", "city", "records")
+    if card_type not in allowed_types:
+        return f"❌ card_type must be one of: {', '.join(allowed_types)}"
+    if format not in ("markdown", "svg"):
+        return "❌ format must be 'markdown' or 'svg'"
+    effective_car_id = _effective_car_id(car_id)
+    now_local = _utcnow().astimezone(USER_TZ)
+
+    if card_type == "drive":
+        data = await _drive_detail_data(effective_car_id, drive_id)
+        if data is None:
+            return f"❌ Drive {drive_id} not found for this car."
+    elif card_type == "charge":
+        data = await _charging_curve_data(effective_car_id, charge_id, 0)
+        if data is None:
+            return f"❌ Charging session {charge_id} not found for this car."
+    elif card_type == "annual":
+        target_year = now_local.year if year is None else year
+        if isinstance(target_year, bool) or not isinstance(target_year, int) \
+                or target_year < 2000 or target_year > 2100:
+            return "❌ year must be between 2000 and 2100"
+        data = await _annual_review_data(effective_car_id, target_year)
+        if "summary" not in data:
+            return f"❌ {data.get('note') or 'No annual data.'}"
+    elif card_type == "monthly":
+        if month is not None:
+            if (not isinstance(month, str) or len(month) != 7 or month[4] != "-"
+                    or not month[:4].isdigit() or not month[5:].isdigit()):
+                return (
+                    f"❌ Invalid month format: '{month}'. Use 'YYYY-MM' "
+                    "(e.g., '2026-03')"
+                )
+            y_i, m_i = int(month[:4]), int(month[5:])
+            if m_i < 1 or m_i > 12:
+                return "❌ month must be between 1 and 12"
+            if y_i < 2000 or y_i > 2100:
+                return "❌ year must be between 2000 and 2100"
+        else:
+            y_i = now_local.year if year is None else year
+            if isinstance(y_i, bool) or not isinstance(y_i, int) \
+                    or y_i < 2000 or y_i > 2100:
+                return "❌ year must be between 2000 and 2100"
+            m_i = now_local.month
+        data = await _monthly_card_data(effective_car_id, y_i, m_i)
+    elif card_type == "city":
+        data = await _city_footprint_data(effective_car_id, 10)
+        if not data.get("cities"):
+            return f"❌ {data.get('note') or 'No city data.'}"
+    else:
+        if year is not None and (
+                isinstance(year, bool) or not isinstance(year, int)
+                or year < 2000 or year > 2100):
+            return "❌ year must be between 2000 and 2100"
+        data = await _records_book_data(effective_car_id, year)
+
+    if format == "markdown":
+        return _render_share_markdown(card_type, data, hide_endpoint)
+    return _render_share_svg(card_type, data, hide_endpoint)
 
 
 # -- Entry point ---------------------------------------------------------------
