@@ -7570,6 +7570,227 @@ async def _sleep_quality_compute(effective_car_id: int, start: datetime, end: da
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 
+_SEVERITY_ORDER = {"critical": 0, "warning": 1, "info": 2}
+
+
+def _sort_alerts(alerts: list[dict]) -> list[dict]:
+    """Sort alerts by severity (critical -> warning -> info), stable within a level."""
+    return sorted(alerts, key=lambda a: _SEVERITY_ORDER.get(a.get("severity"), 3))
+
+
+def _calc_tpms_alerts(tpms: dict) -> list[dict]:
+    """Evaluate tire pressures against TPMS_MIN/MAX and mismatch threshold."""
+    tires = [
+        ("FL", "tpms_pressure_fl"), ("FR", "tpms_pressure_fr"),
+        ("RL", "tpms_pressure_rl"), ("RR", "tpms_pressure_rr"),
+    ]
+    vals = []
+    for label, key in tires:
+        raw = (tpms or {}).get(key)
+        if raw is not None:
+            vals.append((label, float(raw)))
+    if not vals:
+        return []
+    alerts = []
+    for label, val in vals:
+        if val < TPMS_MIN:
+            alerts.append({
+                "severity": "warning", "code": "tpms_low",
+                "title": "胎压偏低",
+                "message": f"{label} 胎压 {val:.2f} bar 低于 {TPMS_MIN} bar",
+                "data": {"tire": label, "pressure_bar": val},
+            })
+        elif val > TPMS_MAX:
+            alerts.append({
+                "severity": "warning", "code": "tpms_high",
+                "title": "胎压偏高",
+                "message": f"{label} 胎压 {val:.2f} bar 高于 {TPMS_MAX} bar",
+                "data": {"tire": label, "pressure_bar": val},
+            })
+    if len(vals) >= 2:
+        avg = sum(v for _, v in vals) / len(vals)
+        for label, val in vals:
+            if abs(val - avg) > TPMS_WARN_DELTA:
+                alerts.append({
+                    "severity": "warning", "code": "tpms_mismatch",
+                    "title": "胎压不均",
+                    "message": f"{label} 胎压 {val:.2f} bar 与四轮均值 {avg:.2f} bar 相差超过 {TPMS_WARN_DELTA} bar",
+                    "data": {"tire": label, "pressure_bar": val, "average_bar": round(avg, 2)},
+                })
+    return alerts
+
+
+@mcp.tool()
+async def tesla_alerts(car_id: int | None = None) -> str:
+    """One-shot vehicle health check: TPMS, low battery, stuck charging, vampire drain, long parking.
+
+    JSON output has severity-sorted alerts (critical / warning / info) and counts.
+    Args:
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info("[TOOL] tesla_alerts called")
+    effective_car_id = _effective_car_id(car_id)
+    return await _cached_result(
+        _vkey("alerts", effective_car_id),
+        ttl=300,
+        fn=lambda: _alerts_compute(effective_car_id),
+    )
+
+
+async def _alerts_compute(effective_car_id: int) -> str:
+    now = _utcnow()
+    pos = await _query_one_async(
+        """
+        /* v13:alerts_latest */
+        SELECT battery_level, ideal_battery_range_km, date, speed,
+               latitude, longitude, is_climate_on,
+               tpms_pressure_fl, tpms_pressure_fr,
+               tpms_pressure_rl, tpms_pressure_rr
+        FROM positions
+        WHERE car_id = %s
+        ORDER BY id DESC
+        LIMIT 1
+        """,
+        (effective_car_id,),
+    )
+    if not pos:
+        return json.dumps({
+            "car_id": effective_car_id,
+            "checked_at": now.isoformat(),
+            "ok": True,
+            "counts": {"critical": 0, "warning": 0, "info": 0},
+            "alerts": [],
+            "status_text": "No recent position data.",
+        }, ensure_ascii=False, indent=2)
+
+    alerts: list[dict] = []
+    alerts.extend(_calc_tpms_alerts(pos))
+
+    battery = pos.get("battery_level")
+    if battery is not None:
+        battery = float(battery)
+        if battery < 5:
+            alerts.append({
+                "severity": "critical", "code": "battery_critical",
+                "title": "电量极低",
+                "message": f"当前电量仅 {battery:.0f}%，请尽快充电。",
+                "data": {"battery_pct": battery},
+            })
+        elif battery < ALERT_LOW_BATTERY_PCT:
+            alerts.append({
+                "severity": "warning", "code": "battery_low",
+                "title": "电量偏低",
+                "message": f"当前电量 {battery:.0f}%，低于阈值 {ALERT_LOW_BATTERY_PCT}%。",
+                "data": {"battery_pct": battery},
+            })
+
+    active_charge = await _query_one_async(
+        """
+        /* v13:alerts_active_charge */
+        SELECT id, start_date, charge_energy_added, start_battery_level, end_battery_level
+        FROM charging_processes
+        WHERE car_id = %s AND end_date IS NULL
+          AND start_date > NOW() - INTERVAL '48 hours'
+        ORDER BY start_date DESC
+        LIMIT 1
+        """,
+        (effective_car_id,),
+    )
+    if active_charge:
+        st = _coerce_dt(active_charge.get("start_date"))
+        if st is not None:
+            age_h = (now - st).total_seconds() / 3600.0
+            if age_h > ALERT_CHARGE_STUCK_HOURS:
+                alerts.append({
+                    "severity": "warning", "code": "charge_stuck",
+                    "title": "充电记录异常持续",
+                    "message": f"充电会话 #{active_charge.get('id')} 已持续 {age_h:.1f} 小时未结束。",
+                    "data": {"charge_id": active_charge.get("id"), "age_hours": round(age_h, 1)},
+                })
+
+    vampire_rows = await _query_async(
+        f"""
+        /* v13:alerts_vampire */
+        WITH events AS ({_VAMPIRE_EVENTS_CTE}),
+        ordered AS ({_VAMPIRE_ORDERED_CTE})
+        SELECT ts,
+               (battery_level - next_battery_level) AS drain,
+               EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 AS hours_gap
+        FROM ordered
+        WHERE kind = 'drive_end'
+          AND next_kind IN ('drive_start', 'charge_start')
+          AND next_ts IS NOT NULL
+          AND ts >= NOW() - INTERVAL '14 days'
+          AND (battery_level - next_battery_level) > 0
+          AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 >= %s
+          AND EXTRACT(EPOCH FROM (next_ts - ts)) / 3600 <= %s
+        ORDER BY drain DESC
+        LIMIT 20
+        """,
+        (effective_car_id, effective_car_id, effective_car_id,
+         VAMPIRE_MIN_HOURS, VAMPIRE_MAX_HOURS),
+    )
+    reported = 0
+    for r in vampire_rows or []:
+        if reported >= 3:
+            break
+        drain = float(r.get("drain") or 0)
+        if drain > ALERT_VAMPIRE_PCT:
+            ts = _coerce_dt(r.get("ts"))
+            alerts.append({
+                "severity": "warning", "code": "vampire_drain",
+                "title": "异常驻车掉电",
+                "message": f"单次驻车掉电 {drain:.1f}%（约 {float(r.get('hours_gap') or 0):.1f} 小时）。",
+                "data": {"drain_pct": drain, "hours_parked": r.get("hours_gap"),
+                         "occurred_at": _format_dt(ts) if ts else None},
+            })
+            reported += 1
+
+    last_drive = await _query_one_async(
+        """
+        /* v13:alerts_last_drive */
+        SELECT end_date
+        FROM drives
+        WHERE car_id = %s AND end_date IS NOT NULL
+        ORDER BY end_date DESC
+        LIMIT 1
+        """,
+        (effective_car_id,),
+    )
+    if last_drive and not active_charge:
+        end_dt = _coerce_dt(last_drive.get("end_date"))
+        if end_dt is not None:
+            parked_days = (now - end_dt).total_seconds() / 86400.0
+            if parked_days >= ALERT_PARKED_DAYS:
+                alerts.append({
+                    "severity": "info", "code": "parked_long",
+                    "title": "长期未行驶",
+                    "message": f"车辆已约 {parked_days:.1f} 天没有新的行程记录。",
+                    "data": {"parked_days": round(parked_days, 1)},
+                })
+
+    alerts = _sort_alerts(alerts)
+    counts = {
+        "critical": sum(1 for a in alerts if a["severity"] == "critical"),
+        "warning": sum(1 for a in alerts if a["severity"] == "warning"),
+        "info": sum(1 for a in alerts if a["severity"] == "info"),
+    }
+    ok = counts["critical"] == 0 and counts["warning"] == 0
+    status_text = (
+        "All checks passed." if ok
+        else f"{counts['critical']} critical, {counts['warning']} warning, {counts['info']} info"
+    )
+    result = {
+        "car_id": effective_car_id,
+        "checked_at": now.isoformat(),
+        "ok": ok,
+        "counts": counts,
+        "alerts": alerts,
+        "status_text": status_text,
+    }
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
 # -- Entry point ---------------------------------------------------------------
 
 if __name__ == "__main__":

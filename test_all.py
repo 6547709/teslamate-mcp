@@ -119,6 +119,8 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
             {"state": "online", "start_date": _NOW - timedelta(hours=1),
              "end_date": _NOW},
         ]
+    if "/* v13:alerts_vampire */" in s:
+        return [{"ts": _NOW - timedelta(days=1), "drain": 12.0, "hours_gap": 10.0}]
     # ---- monthly_summary (CTE joining drives + charging + vampire) ---------
     # Must be matched BEFORE the generic "lead(ts)" and "from drives" checks
     # because the joined SQL contains both patterns.
@@ -238,6 +240,16 @@ def _fake_query_one(sql: str, params: tuple = ()):
                 "end_date": "2026-01-01T10:30:00+00:00", "duration_min": 30,
                 "start_battery_level": 20, "end_battery_level": 80,
                 "charge_energy_added": 70.0, "cost": 80.0, "location": "Supercharger"}
+    if "/* v13:alerts_latest */" in s:
+        return {"battery_level": 4, "ideal_battery_range_km": 15.0, "date": _NOW,
+                "speed": 0, "latitude": 31.2, "longitude": 121.4,
+                "is_climate_on": False, "tpms_pressure_fl": 2.0,
+                "tpms_pressure_fr": 2.8, "tpms_pressure_rl": 2.8,
+                "tpms_pressure_rr": 2.8}
+    if "/* v13:alerts_active_charge */" in s:
+        return None
+    if "/* v13:alerts_last_drive */" in s:
+        return {"end_date": _NOW - timedelta(hours=2)}
     # health check
     if "select 1 as ok" in s:
         return {"ok": 1, "ts": _NOW, "db": "teslamate"}
@@ -1325,6 +1337,42 @@ def test_v13_features():
     _sq_tool = _json.loads(asyncio.run(tesla.tesla_sleep_quality(days=7)))
     check("v1.3 sleep_quality tool returns summary and per_day",
           "summary" in _sq_tool and "per_day" in _sq_tool)
+
+    # ---- Task 8: tesla_alerts ----
+    _sorted_alerts = tesla._sort_alerts([
+        {"severity": "info"}, {"severity": "warning"}, {"severity": "critical"},
+    ])
+    check("v1.3 _sort_alerts orders critical/warning/info",
+          [a["severity"] for a in _sorted_alerts] == ["critical", "warning", "info"])
+    _tpms_bad = tesla._calc_tpms_alerts({
+        "tpms_pressure_fl": 2.0, "tpms_pressure_fr": 2.8,
+        "tpms_pressure_rl": 2.8, "tpms_pressure_rr": 2.8,
+    })
+    check("v1.3 _calc_tpms_alerts warns on low tire",
+          any(a["severity"] == "warning" and a["code"].startswith("tpms_") for a in _tpms_bad),
+          str(_tpms_bad))
+    _tpms_ok = tesla._calc_tpms_alerts({
+        "tpms_pressure_fl": 2.8, "tpms_pressure_fr": 2.8,
+        "tpms_pressure_rl": 2.9, "tpms_pressure_rr": 2.9,
+    })
+    check("v1.3 _calc_tpms_alerts normal tires -> no alerts", _tpms_ok == [])
+    _al = _json.loads(asyncio.run(tesla.tesla_alerts(car_id=1)))
+    check("v1.3 alerts finds critical + warnings and sorts them",
+          _al["ok"] is False and _al["counts"]["critical"] >= 1
+          and _al["counts"]["warning"] >= 1
+          and [a["severity"] for a in _al["alerts"]]
+          == sorted([a["severity"] for a in _al["alerts"]],
+                    key=lambda s: {"critical": 0, "warning": 1, "info": 2}[s]),
+          str(_al))
+    _saved_qq, _saved_qq1 = tesla._query, tesla._query_one
+    try:
+        tesla._query = lambda sql, params=(): []
+        tesla._query_one = lambda sql, params=(): None
+        _al_ok = _json.loads(asyncio.run(tesla.tesla_alerts(car_id=2)))
+        check("v1.3 alerts no data -> ok true, empty alerts",
+              _al_ok["ok"] is True and _al_ok["alerts"] == [])
+    finally:
+        tesla._query, tesla._query_one = _saved_qq, _saved_qq1
 
 
 def main():
