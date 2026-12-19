@@ -250,6 +250,23 @@ def _fake_query_one(sql: str, params: tuple = ()):
         return None
     if "/* v13:alerts_last_drive */" in s:
         return {"end_date": _NOW - timedelta(hours=2)}
+    if "/* v13:records_drive_extremes */" in s:
+        return {"id": 10, "distance": 320.0, "speed_max": 165.0,
+                "start_date": _NOW - timedelta(days=5),
+                "from_name": "Home", "to_name": "Office"}
+    if "/* v13:records_top_speed */" in s:
+        return {"speed_max": 165.0, "start_date": _NOW - timedelta(days=4)}
+    if "/* v13:records_daily_max */" in s:
+        return {"local_date": "2025-05-01", "km": 420.0,
+                "duration_min": 360, "trips": 4}
+    if "/* v13:records_elevation */" in s:
+        return {"max_elevation_m": 1500.0, "min_elevation_m": 5.0}
+    if "/* v13:records_temp_extremes */" in s:
+        return {"coldest_c": -8.0, "hottest_c": 40.0}
+    if "/* v13:records_charge_extremes */" in s:
+        return {"max_charge_kwh": 80.0, "max_cost": 120.0, "min_cost": 5.0}
+    if "/* v13:records_daily_charges */" in s:
+        return {"local_date": "2025-06-02", "charges": 3}
     # health check
     if "select 1 as ok" in s:
         return {"ok": 1, "ts": _NOW, "db": "teslamate"}
@@ -1371,6 +1388,32 @@ def test_v13_features():
         _al_ok = _json.loads(asyncio.run(tesla.tesla_alerts(car_id=2)))
         check("v1.3 alerts no data -> ok true, empty alerts",
               _al_ok["ok"] is True and _al_ok["alerts"] == [])
+    finally:
+        tesla._query, tesla._query_one = _saved_qq, _saved_qq1
+
+    # ---- Task 9: tesla_records_book + single-charge data helper ----
+    _lst = _json.loads(asyncio.run(tesla.get_longest_trip_on_single_charge()))
+    check("v1.3 get_longest_trip_on_single_charge output preserved",
+          _lst["record_distance_km"] == 350.0 and "efficiency_comment" in _lst)
+    _rb = _json.loads(asyncio.run(tesla.tesla_records_book(year=2025)))
+    _by_id = {r["id"]: r for r in _rb["records"]}
+    check("v1.3 records_book has extreme values",
+          _by_id["longest_drive"]["value"] == 320.0
+          and _by_id["top_speed"]["value"] == 165.0
+          and _by_id["longest_single_charge"]["value"] == 350.0
+          and _by_id["most_charges_in_day"]["value"] == 3,
+          str({k: _by_id.get(k, {}).get("value") for k in
+               ("longest_drive", "top_speed", "longest_single_charge", "most_charges_in_day")}))
+    check("v1.3 records_book invalid year -> error",
+          asyncio.run(tesla.tesla_records_book(year=1999)).startswith("❌"))
+    _saved_qq, _saved_qq1 = tesla._query, tesla._query_one
+    try:
+        tesla._query = lambda sql, params=(): []
+        tesla._query_one = lambda sql, params=(): None
+        _rb_empty = _json.loads(asyncio.run(tesla.tesla_records_book(car_id=99)))
+        check("v1.3 records_book no data -> null values, no crash",
+              all(r["value"] is None for r in _rb_empty["records"]),
+              str([r["value"] for r in _rb_empty["records"]]))
     finally:
         tesla._query, tesla._query_one = _saved_qq, _saved_qq1
 

@@ -6423,9 +6423,19 @@ async def get_longest_trip_on_single_charge(car_id: int | None = None) -> str:
     )
 
 
-async def _longest_single_charge_compute(effective_car_id):
+async def _longest_single_charge_data(
+    effective_car_id: int,
+    start_iso: str | None = None,
+    end_iso: str | None = None,
+) -> dict | None:
+    date_filter = ""
+    params: list = [effective_car_id]
+    if start_iso and end_iso:
+        date_filter = " AND cp.start_date >= %s AND cp.start_date < %s"
+        params.extend([start_iso, end_iso])
+    params.append(effective_car_id)
     row = await _query_one_async(
-        """
+        f"""
         WITH charge_windows AS (
             SELECT
                 cp.id AS charge_id,
@@ -6434,7 +6444,7 @@ async def _longest_single_charge_compute(effective_car_id):
                 LEAD(cp.start_date) OVER (ORDER BY cp.start_date) AS next_charge_start,
                 LEAD(cp.start_battery_level) OVER (ORDER BY cp.start_date) AS arrival_battery
             FROM charging_processes cp
-            WHERE cp.car_id = %s AND cp.end_date IS NOT NULL
+            WHERE cp.car_id = %s AND cp.end_date IS NOT NULL {date_filter}
         ),
         window_drives AS (
             SELECT
@@ -6450,7 +6460,7 @@ async def _longest_single_charge_compute(effective_car_id):
                 ON d.car_id = %s
                 AND d.start_date >= cw.charge_end
                 AND d.start_date < cw.next_charge_start
-            -- #18: 只看闭环窗口（有下一次充电）。排除"当前正在进行"的窗口，避免其数据不完整。
+            -- #18: 只看闭环窗口（有下一次充电）。排除“当前正在进行”的窗口，避免其数据不完整。
             WHERE cw.next_charge_start IS NOT NULL
         )
         SELECT
@@ -6466,11 +6476,11 @@ async def _longest_single_charge_compute(effective_car_id):
         ORDER BY total_distance_km DESC
         LIMIT 1
         """,
-        (effective_car_id, effective_car_id),
+        tuple(params),
     )
 
     if not row or not row["total_distance_km"]:
-        return json.dumps({"error": "No complete charge cycles found"}, ensure_ascii=False)
+        return None
 
     distance = float(row["total_distance_km"])
     start_time = _format_dt(row["charge_end"])
@@ -6488,7 +6498,7 @@ async def _longest_single_charge_compute(effective_car_id):
     else:
         comment = f"单次 {distance:.1f} km，还有提升空间哦~"
 
-    result = {
+    return {
         "record_distance_km": round(distance, 1),
         "start_time": start_time,
         "end_time": end_time,
@@ -6497,7 +6507,13 @@ async def _longest_single_charge_compute(effective_car_id):
         "battery_consumed_pct": round(battery_consumed, 1) if battery_consumed else None,
         "efficiency_comment": comment,
     }
-    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+async def _longest_single_charge_compute(effective_car_id):
+    data = await _longest_single_charge_data(effective_car_id)
+    if data is None:
+        return json.dumps({"error": "No complete charge cycles found"}, ensure_ascii=False)
+    return json.dumps(data, ensure_ascii=False, indent=2)
 
 
 # -- v1.3 Insight Tools ---------------------------------------------------------
@@ -7788,6 +7804,195 @@ async def _alerts_compute(effective_car_id: int) -> str:
         "alerts": alerts,
         "status_text": status_text,
     }
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+def _fmt_record_date(raw) -> str | None:
+    dt = _coerce_dt(raw)
+    return _format_dt(dt) if dt else None
+
+
+def _fmt_local_date(raw) -> str | None:
+    if raw is None:
+        return None
+    try:
+        return _coerce_date(raw).isoformat()
+    except (ValueError, TypeError):
+        return str(raw)[:10]
+
+
+@mcp.tool()
+async def tesla_records_book(year: int | None = None, car_id: int | None = None) -> str:
+    """Hall of fame: lifetime (or per-year) driving and charging records.
+
+    Args:
+        year: Optional calendar year in USER_TZ; None = all-time records
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info(f"[TOOL] tesla_records_book called: year={year}")
+    effective_car_id = _effective_car_id(car_id)
+    if year is not None and (not isinstance(year, int) or year < 2000 or year > 2100):
+        return "❌ year must be between 2000 and 2100"
+    return await _cached_result(
+        _vkey("records_book", effective_car_id, year),
+        ttl=3600,
+        fn=lambda: _records_book_compute(effective_car_id, year),
+    )
+
+
+async def _records_book_compute(effective_car_id: int, year: int | None) -> str:
+    if year is not None:
+        start, end = _year_bounds_tz(year)
+        start_iso, end_iso = start.isoformat(), end.isoformat()
+        d_cond = "AND d.start_date >= %s AND d.start_date < %s"
+        c_cond = "AND cp.start_date >= %s AND cp.start_date < %s"
+        extra = (start_iso, end_iso)
+    else:
+        start_iso = end_iso = None
+        d_cond = c_cond = ""
+        extra = ()
+
+    drive_ext = await _query_one_async(
+        f"""
+        /* v13:records_drive_extremes */
+        SELECT d.id, d.distance, d.speed_max, d.start_date,
+               (SELECT display_name FROM addresses WHERE id = d.start_address_id) AS from_name,
+               (SELECT display_name FROM addresses WHERE id = d.end_address_id) AS to_name
+        FROM drives d
+        WHERE d.car_id = %s {d_cond}
+        ORDER BY d.distance DESC NULLS LAST
+        LIMIT 1
+        """,
+        (effective_car_id,) + extra,
+    ) or {}
+    top_speed = await _query_one_async(
+        f"""
+        /* v13:records_top_speed */
+        SELECT d.speed_max, d.start_date
+        FROM drives d
+        WHERE d.car_id = %s {d_cond} AND d.speed_max IS NOT NULL
+        ORDER BY d.speed_max DESC
+        LIMIT 1
+        """,
+        (effective_car_id,) + extra,
+    ) or {}
+    daily_max = await _query_one_async(
+        f"""
+        /* v13:records_daily_max */
+        SELECT ((d.start_date AT TIME ZONE 'UTC') AT TIME ZONE %s)::date AS local_date,
+               SUM(d.distance) AS km,
+               SUM(d.duration_min) AS duration_min,
+               COUNT(*) AS trips
+        FROM drives d
+        WHERE d.car_id = %s {d_cond}
+        GROUP BY 1
+        ORDER BY km DESC NULLS LAST
+        LIMIT 1
+        """,
+        (TIMEZONE, effective_car_id) + extra,
+    ) or {}
+    elev_cond = "AND date >= %s AND date < %s" if year is not None else ""
+    elev = await _query_one_async(
+        f"""
+        /* v13:records_elevation */
+        SELECT MAX(elevation) AS max_elevation_m, MIN(elevation) AS min_elevation_m
+        FROM positions
+        WHERE car_id = %s {elev_cond}
+        """,
+        (effective_car_id,) + extra,
+    ) or {}
+    temp_ext = await _query_one_async(
+        f"""
+        /* v13:records_temp_extremes */
+        SELECT MIN(d.outside_temp_avg) AS coldest_c,
+               MAX(d.outside_temp_avg) AS hottest_c
+        FROM drives d
+        WHERE d.car_id = %s {d_cond}
+          AND d.outside_temp_avg IS NOT NULL AND d.distance > 0
+        """,
+        (effective_car_id,) + extra,
+    ) or {}
+    charge_ext = await _query_one_async(
+        f"""
+        /* v13:records_charge_extremes */
+        SELECT
+            (SELECT cp.charge_energy_added FROM charging_processes cp
+             WHERE cp.car_id = %s AND cp.end_date IS NOT NULL {c_cond}
+             ORDER BY cp.charge_energy_added DESC NULLS LAST LIMIT 1) AS max_charge_kwh,
+            (SELECT MAX(cp.cost) FROM charging_processes cp
+             WHERE cp.car_id = %s AND cp.end_date IS NOT NULL {c_cond}
+               AND cp.cost IS NOT NULL) AS max_cost,
+            (SELECT MIN(cp.cost) FROM charging_processes cp
+             WHERE cp.car_id = %s AND cp.end_date IS NOT NULL {c_cond}
+               AND cp.cost IS NOT NULL AND cp.cost > 0) AS min_cost
+        """,
+        (effective_car_id,) + extra + (effective_car_id,) + extra + (effective_car_id,) + extra,
+    ) or {}
+    daily_charges = await _query_one_async(
+        f"""
+        /* v13:records_daily_charges */
+        SELECT ((cp.start_date AT TIME ZONE 'UTC') AT TIME ZONE %s)::date AS local_date,
+               COUNT(*) AS charges
+        FROM charging_processes cp
+        WHERE cp.car_id = %s AND cp.end_date IS NOT NULL {c_cond}
+        GROUP BY 1
+        ORDER BY charges DESC
+        LIMIT 1
+        """,
+        (TIMEZONE, effective_car_id) + extra,
+    ) or {}
+    single_charge = await _longest_single_charge_data(effective_car_id, start_iso, end_iso)
+
+    def _num(raw, ndigits=1):
+        return round(float(raw), ndigits) if raw is not None else None
+
+    weakest_detail = None
+    if drive_ext.get("from_name") or drive_ext.get("to_name"):
+        weakest_detail = f"{drive_ext.get('from_name') or '?'} → {drive_ext.get('to_name') or '?'}"
+
+    records = [
+        {"id": "longest_drive", "title": "最长单次行程",
+         "value": _num(drive_ext.get("distance")), "unit": "km",
+         "date": _fmt_record_date(drive_ext.get("start_date")), "detail": weakest_detail},
+        {"id": "daily_max_distance", "title": "单日最远里程",
+         "value": _num(daily_max.get("km")), "unit": "km",
+         "date": _fmt_local_date(daily_max.get("local_date")),
+         "detail": (f"{daily_max.get('trips', 0)} 次行程 / {daily_max.get('duration_min') or 0} 分钟"
+                    if daily_max else None)},
+        {"id": "top_speed", "title": "最高时速",
+         "value": _num(top_speed.get("speed_max")), "unit": "km/h",
+         "date": _fmt_record_date(top_speed.get("start_date")), "detail": None},
+        {"id": "max_elevation", "title": "最高海拔",
+         "value": _num(elev.get("max_elevation_m")), "unit": "m", "date": None, "detail": None},
+        {"id": "min_elevation", "title": "最低海拔",
+         "value": _num(elev.get("min_elevation_m")), "unit": "m", "date": None, "detail": None},
+        {"id": "coldest_drive", "title": "最冷行程",
+         "value": _num(temp_ext.get("coldest_c")), "unit": "°C", "date": None, "detail": None},
+        {"id": "hottest_drive", "title": "最热行程",
+         "value": _num(temp_ext.get("hottest_c")), "unit": "°C", "date": None, "detail": None},
+        {"id": "longest_single_charge", "title": "单次充电最远",
+         "value": _num(single_charge.get("record_distance_km")) if single_charge else None,
+         "unit": "km",
+         "date": single_charge.get("start_time") if single_charge else None,
+         "detail": single_charge.get("efficiency_comment") if single_charge else None},
+        {"id": "max_charge_kwh", "title": "单次充入最多",
+         "value": _num(charge_ext.get("max_charge_kwh")), "unit": "kWh",
+         "date": None, "detail": None},
+        {"id": "most_expensive_charge", "title": "最贵一次充电",
+         "value": _num(charge_ext.get("max_cost"), 2), "unit": "RMB", "date": None, "detail": None},
+        {"id": "cheapest_charge", "title": "最便宜一次充电",
+         "value": _num(charge_ext.get("min_cost"), 2), "unit": "RMB", "date": None, "detail": None},
+        {"id": "most_charges_in_day", "title": "单日最多充电次数",
+         "value": int(daily_charges["charges"]) if daily_charges.get("charges") is not None else None,
+         "unit": "次", "date": _fmt_local_date(daily_charges.get("local_date")), "detail": None},
+    ]
+    result = {
+        "period": "all_time" if year is None else str(year),
+        "car_id": effective_car_id,
+        "records": records,
+    }
+    if all(r["value"] is None for r in records):
+        result["note"] = "No records found — no driving or charging data."
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 
