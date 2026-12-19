@@ -4,9 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this project is
 
-A single-file **FastMCP** server (`tesla.py`, ~10900 lines) that exposes **57 read-only analytics tools** over a TeslaMate PostgreSQL database. There is no Tesla Owner API token — every tool reads from the local TeslaMate schema (drives, charging_processes, cars, geofences, addresses, positions, etc.). Multi-car is supported via `car_id`; v1.2.x adds optional AMAP (高德) geocoding; weather uses free Open-Meteo (no key) by default via `WEATHER_PROVIDER=auto|open-meteo|qweather|off`, with optional QWeather (和风天气) enrichment when keys are set. v1.3.0 adds 19 Mytess-inspired tools (annual review, period insights, on-this-day, heatmap, sleep quality, alerts, parking status, fleet overview, records book, charging curve/habits/stability/cost report, real range, drive detail, route compare, trip stitch, city footprint, share cards).
+A single-file **FastMCP** server (`tesla.py`, ~10900 lines) that exposes **58 read-only analytics tools** over a TeslaMate PostgreSQL database. There is no Tesla Owner API token — every tool reads from the local TeslaMate schema (drives, charging_processes, cars, geofences, addresses, positions, etc.). Multi-car is supported via `car_id`; v1.2.x adds optional AMAP (高德) geocoding; weather uses free Open-Meteo (no key) by default via `WEATHER_PROVIDER=auto|open-meteo|qweather|off`, with optional QWeather (和风天气) enrichment when keys are set. v1.3.0 adds 19 Mytess-inspired tools (annual review, period insights, on-this-day, heatmap, sleep quality, alerts, parking status, fleet overview, records book, charging curve/habits/stability/cost report, real range, drive detail, route compare, trip stitch, city footprint, share cards).
 
-Default transport is **stdio**; set `MCP_TRANSPORT=streamable-http` for the Docker / HTTP deployment on port 8080.
+v1.5.0 adds `tesla_data_quality` (read-only audit for unclosed records, missing costs/samples/range/address, freshness). Default transport is **stdio**; set `MCP_TRANSPORT=streamable-http` for the Docker / HTTP deployment on port 8080.
 
 ## Build & run
 

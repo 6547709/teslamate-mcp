@@ -21,6 +21,8 @@ A Model Context Protocol (MCP) server providing Tesla vehicle analytics through 
 > **v1.3.4 patch (2026-12-19)**: fixed `tesla_monthly_summary` failing with a parameter-formatting error because its vampire CTE template was not expanded; `tesla_savings` now scopes "this month" to the `TIMEZONE` local calendar month; `get_charging_vintage_data` now returns the session ID when an explicit `charge_id` is supplied.
 >
 > **v1.4.0 update (2026-12-19)**: weather now defaults to **free Open-Meteo** — `tesla_weather`, `tesla_efficiency_by_weather`, and trip/vampire weather display work with no API key. QWeather is still supported; `WEATHER_PROVIDER=auto|open-meteo|qweather|off` selects the provider.
+>
+> **v1.5.0 update (2026-12-19)**: adds read-only data quality audit `tesla_data_quality`; fixes annual review missing-cost estimates, charging detail query performance, monthly report efficiency basis, alerts missing multiple unclosed charges, and record book dates.
 
 ### 🆕 19 new tools
 
@@ -45,7 +47,7 @@ A Model Context Protocol (MCP) server providing Tesla vehicle analytics through 
 ### 🔄 Deploy
 
 ```bash
-docker pull ghcr.io/6547709/teslamate-mcp:1.4.0   # or :latest
+docker pull ghcr.io/6547709/teslamate-mcp:1.5.0   # or :latest
 ```
 
 ---
@@ -118,7 +120,7 @@ Multi-arch image: **linux/amd64 + linux/arm64**. Full list in [CHANGELOG.md](CHA
 
 ## Features
 
-**57 tools** across eleven categories — multi-vehicle support via optional `car_id` parameter
+**58 tools** across eleven categories — multi-vehicle support via optional `car_id` parameter
 
 **Multi-vehicle:** All tools accept an optional `car_id` parameter to query a specific vehicle. Use `tesla_cars()` to list all registered vehicles.
 
@@ -216,6 +218,7 @@ Multi-arch image: **linux/amd64 + linux/arm64**. Full list in [CHANGELOG.md](CHA
 | `tesla_parking_status` | Current parked/charging/driving status, parked duration and location |
 | `tesla_fleet_overview` | Multi-car comparison overview (period/lifetime stats and rankings) |
 | `tesla_records_book` | Hall of fame: lifetime or per-year driving and charging records |
+| `tesla_data_quality` | Data quality audit: unclosed records, missing cost/samples/range/address, freshness |
 
 ### ⚡ Charging Deep Dive (new in v1.3)
 

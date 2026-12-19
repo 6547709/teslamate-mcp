@@ -9,6 +9,48 @@
 
 All notable changes are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-19
+
+### 中文
+
+数据质量与查询优化版本 —— **0 项数据库改动**，新增 1 个只读诊断工具，修复 5 项真实数据问题。
+
+#### ✨ 新增
+
+- `tesla_data_quality` — 只读数据质量诊断：未结束充电/行程、缺失充电费用与估算影响、缺失采样曲线、缺失续航/地址、数据新鲜度，返回问题数量、样例 ID 和汇总状态。
+
+#### 🐛 修复
+
+- `tesla_annual_review`：缺失充电费用按 `TESLA_ELECTRICITY_RATE_RMB` 估算，新增 `cost_estimated` 标记（年度及月度），避免费用为 0 导致同比失真。
+- `get_charging_vintage_data`：改用 `charging_processes.position_id` 直接关联 `positions`，并为缺失 `position_id`/温度保留回退查询，显著降低冷启动耗时。
+- `generate_monthly_driving_report`：平均能耗改用行驶续航差值计算，与年度回顾口径一致；缺失充电费用按传入电价估算。
+- `tesla_alerts`：检查全部未结束充电记录，返回未结束数量、超时数量及样例 ID，不再被最新一条记录遮蔽。
+- `tesla_records_book`：多个独立查询改为受限并发执行；为海拔、温度、充电费用与电量纪录补充日期和充电 ID。
+
+#### ✅ 测试
+
+- `test_all.py` 新增 9 项回归断言，共 **405 项全部通过**。
+
+### English
+
+Data quality and query optimization release — **0 database changes**, +1 read-only diagnostic tool and 5 fixes from real-data review.
+
+#### ✨ Added
+
+- `tesla_data_quality` — read-only diagnostic audit: unclosed charges/drives, missing charging cost and estimated impact, missing samples, missing range/address, data freshness; returns counts, sample IDs and summary status.
+
+#### 🐛 Fixed
+
+- `tesla_annual_review`: estimates missing charging cost at `TESLA_ELECTRICITY_RATE_RMB` and exposes `cost_estimated` (summary and monthly), avoiding zero-cost YoY distortion.
+- `get_charging_vintage_data`: joins `positions` directly via `charging_processes.position_id` with a fallback for null position/temperature, greatly reducing cold-start latency.
+- `generate_monthly_driving_report`: average efficiency now uses drive range delta (consistent with annual review); missing charging cost uses the supplied price.
+- `tesla_alerts`: inspects all unclosed charging records, reporting count, stale count and sample IDs instead of being masked by the newest record.
+- `tesla_records_book`: independent queries now run with bounded concurrency; elevation, temperature, charge energy/cost records include dates and charge IDs.
+
+#### ✅ Tests
+
+- `test_all.py` adds 9 regression assertions; **405 passed**.
+
 ## [1.4.0] - 2026-12-19
 
 ### 中文

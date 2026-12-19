@@ -21,6 +21,8 @@
 > **v1.3.4 补丁（2026-12-19）**：修复 `tesla_monthly_summary` 月度汇总 SQL 模板未展开导致的参数格式化报错；`tesla_savings` 本月统计改用 `TIMEZONE` 本地月边界；`get_charging_vintage_data` 指定 `charge_id` 时正确返回会话 ID。
 >
 > **v1.4.0 更新（2026-12-19）**：天气功能默认接入**免费 Open-Meteo**（无需 API Key 即可使用 `tesla_weather`、`tesla_efficiency_by_weather`、行程与掉电天气展示）；仍支持配置和风天气；新增 `WEATHER_PROVIDER=auto|open-meteo|qweather|off`。
+>
+> **v1.5.0 更新（2026-12-19）**：新增只读数据质量诊断工具 `tesla_data_quality`；修复年度回顾缺失费用估算、充电详情查询性能、月度报告能耗口径、多条未结束充电告警漏报，并为记录簿补充日期。
 
 ### 🆕 新增 19 个工具
 
@@ -45,14 +47,14 @@
 ### 🔄 部署
 
 ```bash
-docker pull ghcr.io/6547709/teslamate-mcp:1.4.0   # 或 :latest
+docker pull ghcr.io/6547709/teslamate-mcp:1.5.0   # 或 :latest
 ```
 
 ---
 
 ## 功能特性
 
-**57 个工具**，分为十一大类 — 多车辆支持，所有工具都支持可选的 `car_id` 参数
+**58 个工具**，分为十一大类 — 多车辆支持，所有工具都支持可选的 `car_id` 参数
 
 **多车辆支持：** 所有工具都支持可选的 `car_id` 参数来查询特定车辆。使用 `tesla_cars()` 列出所有已注册的车辆。
 
@@ -150,6 +152,7 @@ docker pull ghcr.io/6547709/teslamate-mcp:1.4.0   # 或 :latest
 | `tesla_parking_status` | 当前停车/充电/行驶状态、停车时长与位置 |
 | `tesla_fleet_overview` | 多车对比总览（周期/终身统计与排行） |
 | `tesla_records_book` | 名人堂：终身或年度驾驶/充电纪录 |
+| `tesla_data_quality` | 数据质量诊断：未结束记录、缺失费用/采样/续航/地址、数据新鲜度 |
 
 ### ⚡ 充电深度（v1.3 新增）
 

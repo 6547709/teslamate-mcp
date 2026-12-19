@@ -54,6 +54,7 @@ Read tools (TeslaMate):
   # System & History
   tesla_state_history     -- Vehicle state transitions (online/asleep/offline)
   tesla_software_updates  -- Firmware version history
+  tesla_data_quality      -- Read-only data quality audit (unclosed records, gaps)
 
 Environment variables:
   # TeslaMate Postgres
@@ -142,7 +143,7 @@ def _get_http_client(timeout: float = 10.0) -> httpx.AsyncClient:
 # Source of truth for this release. Bump this constant when tagging a new
 # release. Overridable at runtime via env (Docker build-arg) or git describe
 # for development checkouts.
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 
 def _detect_version() -> str:
@@ -689,7 +690,7 @@ mcp = FastMCP(
     name="teslamate-mcp",
     version=VERSION,
     instructions=(
-        "TeslaMate MCP server providing 57 read-only analytics tools over "
+        "TeslaMate MCP server providing 58 read-only analytics tools over "
         "your TeslaMate PostgreSQL data. Call tesla_version() for build info."
     ),
     website_url="https://github.com/6547709/teslamate-mcp",
@@ -1133,6 +1134,18 @@ async def _query_async(sql: str, params: tuple = ()) -> list[dict]:
 
 async def _query_one_async(sql: str, params: tuple = ()) -> dict | None:
     return await asyncio.to_thread(_query_one, sql, params)
+
+
+async def _gather_queries(coros, limit: int | None = None):
+    if limit is None:
+        limit = max(1, min(4, getattr(_pool, "maxconn", 4)))
+    sem = asyncio.Semaphore(limit)
+
+    async def _run(coro):
+        async with sem:
+            return await coro
+
+    return await asyncio.gather(*(_run(c) for c in coros))
 
 
 async def _cached_query_async(key: str, sql: str, params: tuple = (), ttl: int = 300) -> list[dict]:
@@ -2008,7 +2021,7 @@ async def tesla_version() -> str:
         tool_count = len(tools)
     except Exception:
         # Fallback used when mcp.list_tools() raises (e.g. test envs without fastmcp).
-        tool_count = 57  # fallback
+        tool_count = 58  # fallback
 
     # DB health check (1-row query with tight timeout)
     db_status = "not configured"
@@ -6028,53 +6041,38 @@ async def get_charging_vintage_data(charge_id: int | None = None, car_id: int | 
 
 async def _charging_vintage_compute(effective_car_id, charge_id):
     if charge_id is not None:
-        row = await _query_one_async(
-            """
-            SELECT cp.id, cp.start_date, cp.end_date, cp.duration_min,
-                   cp.start_battery_level, cp.end_battery_level,
-                   cp.charge_energy_added,
-                   cp.cost,
-                   COALESCE(gf.name, sa.display_name) AS location,
-                   pos.outside_temp AS outside_temp_avg
-            FROM charging_processes cp
-            LEFT JOIN geofences gf ON cp.geofence_id = gf.id
-            LEFT JOIN addresses sa ON cp.address_id = sa.id
-            LEFT JOIN LATERAL (
-                SELECT outside_temp FROM positions
-                WHERE car_id = cp.car_id
-                  AND date <= cp.start_date
-                  AND outside_temp IS NOT NULL
-                ORDER BY date DESC LIMIT 1
-            ) pos ON true
-            WHERE cp.car_id = %s AND cp.id = %s
-            """,
-            (effective_car_id, charge_id,),
-        )
+        where = "cp.car_id = %s AND cp.id = %s"
+        params = (effective_car_id, charge_id)
+        order = ""
     else:
-        row = await _query_one_async(
-            """
-            SELECT cp.id, cp.start_date, cp.end_date, cp.duration_min,
-                   cp.start_battery_level, cp.end_battery_level,
-                   cp.charge_energy_added,
-                   cp.cost,
-                   COALESCE(gf.name, sa.display_name) AS location,
-                   pos.outside_temp AS outside_temp_avg
-            FROM charging_processes cp
-            LEFT JOIN geofences gf ON cp.geofence_id = gf.id
-            LEFT JOIN addresses sa ON cp.address_id = sa.id
-            LEFT JOIN LATERAL (
-                SELECT outside_temp FROM positions
-                WHERE car_id = cp.car_id
-                  AND date <= cp.start_date
-                  AND outside_temp IS NOT NULL
-                ORDER BY date DESC LIMIT 1
-            ) pos ON true
-            WHERE cp.car_id = %s AND cp.end_date IS NOT NULL
-            ORDER BY cp.start_date DESC
-            LIMIT 1
-            """,
-            (effective_car_id,),
-        )
+        where = "cp.car_id = %s AND cp.end_date IS NOT NULL"
+        params = (effective_car_id,)
+        order = "ORDER BY cp.start_date DESC LIMIT 1"
+    row = await _query_one_async(
+        f"""
+        SELECT cp.id, cp.start_date, cp.end_date, cp.duration_min,
+               cp.start_battery_level, cp.end_battery_level,
+               cp.charge_energy_added,
+               cp.cost,
+               COALESCE(gf.name, sa.display_name) AS location,
+               COALESCE(p.outside_temp, pos.outside_temp) AS outside_temp_avg
+        FROM charging_processes cp
+        LEFT JOIN geofences gf ON cp.geofence_id = gf.id
+        LEFT JOIN addresses sa ON cp.address_id = sa.id
+        LEFT JOIN positions p ON p.id = cp.position_id
+        LEFT JOIN LATERAL (
+            SELECT outside_temp FROM positions
+            WHERE (cp.position_id IS NULL OR p.outside_temp IS NULL)
+              AND car_id = cp.car_id
+              AND date <= cp.start_date
+              AND outside_temp IS NOT NULL
+            ORDER BY date DESC LIMIT 1
+        ) pos ON true
+        WHERE {where}
+        {order}
+        """,
+        params,
+    )
 
     if not row:
         return json.dumps({"error": "未找到对应的充电记录"}, ensure_ascii=False)
@@ -6294,7 +6292,13 @@ async def _monthly_driving_report_compute(effective_car_id, target_month, electr
             COALESCE(SUM(distance), 0) AS total_km,
             COALESCE(SUM(duration_min), 0) AS total_min,
             COALESCE(MAX(distance), 0) AS max_single_km,
-            COALESCE(MAX(speed_max), 0) AS max_speed_kmh
+            COALESCE(MAX(speed_max), 0) AS max_speed_kmh,
+            COALESCE(SUM(CASE WHEN start_ideal_range_km IS NOT NULL
+                               AND end_ideal_range_km IS NOT NULL
+                              THEN start_ideal_range_km - end_ideal_range_km
+                              ELSE 0 END), 0) AS range_delta,
+            COALESCE(SUM(distance) FILTER (WHERE start_ideal_range_km IS NOT NULL
+                                             AND end_ideal_range_km IS NOT NULL), 0) AS valid_km
         FROM drives
         WHERE car_id = %s AND start_date >= %s AND start_date < %s
         """,
@@ -6306,6 +6310,8 @@ async def _monthly_driving_report_compute(effective_car_id, target_month, electr
     total_min = drive_r.get("total_min") or 0
     max_single_km = drive_r.get("max_single_km") or 0.0
     max_speed_kmh = drive_r.get("max_speed_kmh") or 0.0
+    range_delta = float(drive_r.get("range_delta") or 0)
+    valid_km = float(drive_r.get("valid_km") if drive_r.get("valid_km") is not None else total_km)
 
     # -- Charge stats
     charge_rows = await _query_async(
@@ -6313,17 +6319,19 @@ async def _monthly_driving_report_compute(effective_car_id, target_month, electr
         SELECT
             COUNT(id) AS charge_count,
             COALESCE(SUM(charge_energy_added), 0) AS total_kwh,
-            COALESCE(SUM(cost), 0) AS total_cost
+            COALESCE(SUM(COALESCE(cost, COALESCE(charge_energy_added, 0) * %s)), 0) AS total_cost,
+            COUNT(*) FILTER (WHERE cost IS NULL) AS cost_missing
         FROM charging_processes
         WHERE car_id = %s AND start_date >= %s AND start_date < %s
           AND end_date IS NOT NULL
         """,
-        (effective_car_id, start_iso, end_iso),
+        (electricity_price, effective_car_id, start_iso, end_iso),
     )
     charge_r = charge_rows[0] if charge_rows else {}
     charge_count = charge_r.get("charge_count") or 0
     total_kwh = charge_r.get("total_kwh") or 0.0
     total_cost = charge_r.get("total_cost") or 0.0
+    cost_estimated = bool(charge_r.get("cost_missing"))
     kwh_estimated = False
 
     # Fallback: if no charge sessions recorded in month, estimate from ideal-range deltas
@@ -6343,6 +6351,7 @@ async def _monthly_driving_report_compute(effective_car_id, target_month, electr
 
     if total_cost == 0 and total_kwh > 0:
         total_cost = round(total_kwh * electricity_price, 2)
+        cost_estimated = True
 
     # -- Vampire drain in the month (for penalty). See tesla_vampire_drain for rationale.
     # BUG-4: use the shared VAMPIRE_MIN_HOURS/MAX_HOURS so the monthly report's
@@ -6374,7 +6383,12 @@ async def _monthly_driving_report_compute(effective_car_id, target_month, electr
             vampire_penalty = 2
 
     # -- Efficiency and score
-    avg_eff_wh_km = round(total_kwh * 1000 / total_km, 1) if total_km > 0 else 0
+    kwh_per_km = _get_car_config(effective_car_id)["kwh_per_km"]
+    drive_kwh = max(range_delta, 0.0) * kwh_per_km if kwh_per_km > 0 else 0.0
+    if drive_kwh > 0 and valid_km > 0:
+        avg_eff_wh_km = round(drive_kwh * 1000 / valid_km, 1)
+    else:
+        avg_eff_wh_km = round(total_kwh * 1000 / total_km, 1) if total_km > 0 else 0
     cost_per_km = round(total_cost / total_km, 3) if total_km > 0 else 0
     eff_penalty = max(0, int((avg_eff_wh_km - 150) / 10))
     speed_penalty = 2 if max_speed_kmh > 130 else 0
@@ -6405,7 +6419,8 @@ async def _monthly_driving_report_compute(effective_car_id, target_month, electr
         "**⚡ 补能与消耗**",
         f"- 充电次数：[{charge_count}] 次",
         f"- 累计充入：[{total_kwh:.1f}] kWh" + ("（估算）" if kwh_estimated else ""),
-        f"- 预估电费：¥[{total_cost:.2f}] (每公里仅需 ¥[{cost_per_km:.3f}])",
+        f"- 预估电费：¥[{total_cost:.2f}]" + ("（含估算）" if cost_estimated else "")
+        + f" (每公里仅需 ¥[{cost_per_km:.3f}])",
         f"- 平均能耗：[{avg_eff_wh_km:.0f}] Wh/km",
         "",
         "**🏆 驾驶档案**",
@@ -6842,7 +6857,8 @@ async def _annual_review_data(effective_car_id: int, year: int) -> dict:
         SELECT date_trunc('month', (cp.start_date AT TIME ZONE 'UTC') AT TIME ZONE %s) AS month,
                COUNT(*) AS sessions,
                COALESCE(SUM(cp.charge_energy_added), 0) AS kwh,
-               COALESCE(SUM(cp.cost), 0) AS cost,
+               COALESCE(SUM(COALESCE(cp.cost, COALESCE(cp.charge_energy_added, 0) * %s)), 0) AS cost,
+               COUNT(*) FILTER (WHERE cp.cost IS NULL) AS cost_missing,
                COALESCE(AVG(cp.start_battery_level), 0) AS avg_start_soc,
                COALESCE(AVG(cp.end_battery_level), 0) AS avg_end_soc
         FROM charging_processes cp
@@ -6851,7 +6867,7 @@ async def _annual_review_data(effective_car_id: int, year: int) -> dict:
         GROUP BY 1
         ORDER BY 1
         """,
-        (TIMEZONE, effective_car_id, start_iso, end_iso),
+        (TIMEZONE, ELECTRICITY_RATE_RMB, effective_car_id, start_iso, end_iso),
     )
     top_dest_rows = await _query_async(
         """
@@ -6900,18 +6916,20 @@ async def _annual_review_data(effective_car_id: int, year: int) -> dict:
              WHERE car_id = %s AND start_date >= %s AND start_date < %s) AS trips,
             (SELECT COALESCE(SUM(charge_energy_added), 0) FROM charging_processes
              WHERE car_id = %s AND end_date IS NOT NULL AND start_date >= %s AND start_date < %s) AS charge_kwh,
-            (SELECT COALESCE(SUM(cost), 0) FROM charging_processes
+            (SELECT COALESCE(SUM(COALESCE(cost, COALESCE(charge_energy_added, 0) * %s)), 0)
+             FROM charging_processes
              WHERE car_id = %s AND end_date IS NOT NULL AND start_date >= %s AND start_date < %s) AS charge_cost
         """,
         (effective_car_id, prev_start, prev_end,
          effective_car_id, prev_start, prev_end,
          effective_car_id, prev_start, prev_end,
-         effective_car_id, prev_start, prev_end),
+         ELECTRICITY_RATE_RMB, effective_car_id, prev_start, prev_end),
     )
 
     monthly = {
         m: {"month": m, "km": 0.0, "trips": 0, "drive_kwh": 0.0,
-            "charge_kwh": 0.0, "cost": 0.0, "duration_min": 0, "active_days": 0}
+            "charge_kwh": 0.0, "cost": 0.0, "cost_estimated": False,
+            "duration_min": 0, "active_days": 0}
         for m in range(1, 13)
     }
 
@@ -6947,6 +6965,7 @@ async def _annual_review_data(effective_car_id: int, year: int) -> dict:
     charge_sessions = 0
     charge_kwh = 0.0
     charge_cost = 0.0
+    cost_estimated = False
     soc_weighted_start = 0.0
     soc_weighted_end = 0.0
     for r in charge_rows:
@@ -6954,6 +6973,9 @@ async def _annual_review_data(effective_car_id: int, year: int) -> dict:
         sessions = int(r.get("sessions") or 0)
         kwh = float(r.get("kwh") or 0)
         cost = float(r.get("cost") or 0)
+        if int(r.get("cost_missing") or 0) > 0:
+            monthly[m]["cost_estimated"] = True
+            cost_estimated = True
         monthly[m]["charge_kwh"] += kwh
         monthly[m]["cost"] += cost
         charge_sessions += sessions
@@ -6979,6 +7001,7 @@ async def _annual_review_data(effective_car_id: int, year: int) -> dict:
             "drive_kwh": round(entry["drive_kwh"], 1) if kwh_per_km > 0 else None,
             "charge_kwh": round(entry["charge_kwh"], 1),
             "cost": round(entry["cost"], 2),
+            "cost_estimated": bool(entry["cost_estimated"]),
             "duration_min": entry["duration_min"],
             "active_days": entry["active_days"],
         })
@@ -7008,6 +7031,7 @@ async def _annual_review_data(effective_car_id: int, year: int) -> dict:
         "charge_sessions": charge_sessions,
         "charge_kwh": round(charge_kwh, 1),
         "charge_cost": round(charge_cost, 2),
+        "cost_estimated": cost_estimated,
         "cost_per_km": cost_per_km,
         "avg_charge_start_soc": round(soc_weighted_start / charge_sessions, 1) if charge_sessions else None,
         "avg_charge_end_soc": round(soc_weighted_end / charge_sessions, 1) if charge_sessions else None,
@@ -7999,28 +8023,49 @@ async def _alerts_compute(effective_car_id: int) -> str:
                 "data": {"battery_pct": battery},
             })
 
+    stale_cutoff = (now - timedelta(hours=ALERT_CHARGE_STUCK_HOURS)).isoformat()
     active_charge = await _query_one_async(
         """
         /* v13:alerts_active_charge */
-        SELECT id, start_date, charge_energy_added, start_battery_level, end_battery_level
+        SELECT COUNT(*) AS unclosed_count,
+               COUNT(*) FILTER (WHERE start_date < %s) AS stale_count,
+               MIN(start_date) AS oldest_start,
+               MAX(start_date) AS latest_start,
+               (ARRAY_AGG(id ORDER BY start_date ASC))[1] AS oldest_id,
+               ARRAY_AGG(id ORDER BY start_date ASC) FILTER (WHERE start_date < %s) AS stale_charge_ids
         FROM charging_processes
         WHERE car_id = %s AND end_date IS NULL
-        ORDER BY start_date DESC
-        LIMIT 1
         """,
-        (effective_car_id,),
+        (stale_cutoff, stale_cutoff, effective_car_id),
     )
-    if active_charge:
-        st = _coerce_dt(active_charge.get("start_date"))
-        if st is not None:
-            age_h = (now - st).total_seconds() / 3600.0
-            if age_h > ALERT_CHARGE_STUCK_HOURS:
-                alerts.append({
-                    "severity": "warning", "code": "charge_stuck",
-                    "title": "充电记录异常持续",
-                    "message": f"充电会话 #{active_charge.get('id')} 已持续 {age_h:.1f} 小时未结束。",
-                    "data": {"charge_id": active_charge.get("id"), "age_hours": round(age_h, 1)},
-                })
+    unclosed_charge_count = int(active_charge.get("unclosed_count") or 0) if active_charge else 0
+    if unclosed_charge_count > 0:
+        stale_count = int(active_charge.get("stale_count") or 0)
+        oldest_st = _coerce_dt(active_charge.get("oldest_start"))
+        if stale_count > 0 and oldest_st is not None:
+            age_h = (now - oldest_st).total_seconds() / 3600.0
+            stale_ids = [
+                int(x) for x in (active_charge.get("stale_charge_ids") or [])
+                if x is not None
+            ]
+            ids_text = "、".join(f"#{i}" for i in stale_ids[:5])
+            if len(stale_ids) > 5:
+                ids_text += f" 等 {len(stale_ids)} 条"
+            alerts.append({
+                "severity": "warning", "code": "charge_stuck",
+                "title": "充电记录异常持续",
+                "message": (
+                    f"检测到 {stale_count} 条未结束充电记录（共 {int(active_charge.get('unclosed_count') or 0)} 条未结束），"
+                    f"最早 #{active_charge.get('oldest_id')} 已持续 {age_h:.1f} 小时：{ids_text}。"
+                ),
+                "data": {
+                    "charge_id": active_charge.get("oldest_id"),
+                    "age_hours": round(age_h, 1),
+                    "stale_count": stale_count,
+                    "unclosed_count": int(active_charge.get("unclosed_count") or 0),
+                    "stale_charge_ids": stale_ids,
+                },
+            })
 
     vampire_rows = await _query_async(
         f"""
@@ -8071,7 +8116,7 @@ async def _alerts_compute(effective_car_id: int) -> str:
         """,
         (effective_car_id,),
     )
-    if last_drive and not active_charge:
+    if last_drive and unclosed_charge_count == 0:
         end_dt = _coerce_dt(last_drive.get("end_date"))
         if end_dt is not None:
             parked_days = (now - end_dt).total_seconds() / 86400.0
@@ -8100,6 +8145,325 @@ async def _alerts_compute(effective_car_id: int) -> str:
         "ok": ok,
         "counts": counts,
         "alerts": alerts,
+        "status_text": status_text,
+    }
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+async def tesla_data_quality(car_id: int | None = None) -> str:
+    """Audit TeslaMate data quality: unclosed records, missing costs/samples, incomplete drives, freshness.
+
+    Read-only diagnostic. JSON output includes issue counts, sample IDs and freshness timestamps.
+    Args:
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info("[TOOL] tesla_data_quality called")
+    effective_car_id = _effective_car_id(car_id)
+    return await _cached_result(
+        _vkey("data_quality", effective_car_id),
+        ttl=300,
+        fn=lambda: _data_quality_compute(effective_car_id),
+    )
+
+
+async def _data_quality_compute(effective_car_id: int) -> str:
+    now = _utcnow()
+    stale_cutoff = (now - timedelta(hours=ALERT_CHARGE_STUCK_HOURS)).isoformat()
+
+    def _fmt_ts(raw):
+        dt = _coerce_dt(raw)
+        return _format_dt(dt) if dt else None
+
+    charging, sample_summary, drives, freshness = await _gather_queries([
+        _query_one_async(
+            """
+            /* v13:dq_charging */
+            SELECT COUNT(*) FILTER (WHERE cp.end_date IS NULL) AS unclosed_charges,
+                   COUNT(*) FILTER (WHERE cp.end_date IS NULL AND cp.start_date < %s) AS stale_unclosed_charges,
+                   MIN(cp.start_date) FILTER (WHERE cp.end_date IS NULL) AS oldest_unclosed_start,
+                   COUNT(*) FILTER (WHERE cp.end_date IS NOT NULL AND cp.cost IS NULL) AS missing_charge_cost,
+                   COALESCE(SUM(cp.charge_energy_added) FILTER (
+                       WHERE cp.end_date IS NOT NULL AND cp.cost IS NULL), 0) AS missing_cost_kwh,
+                   COUNT(*) FILTER (WHERE cp.end_date IS NOT NULL
+                                      AND cp.charge_energy_added IS NULL) AS missing_charge_energy,
+                   COUNT(*) FILTER (WHERE cp.end_date IS NOT NULL
+                                      AND (cp.start_battery_level IS NULL OR cp.end_battery_level IS NULL)) AS missing_charge_soc
+            FROM charging_processes cp
+            WHERE cp.car_id = %s
+            """,
+            (stale_cutoff, effective_car_id),
+        ),
+        _query_one_async(
+            """
+            /* v13:dq_charge_samples */
+            SELECT COUNT(*) AS charges_without_samples
+            FROM charging_processes cp
+            WHERE cp.car_id = %s AND cp.end_date IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM charges c WHERE c.charging_process_id = cp.id
+              )
+            """,
+            (effective_car_id,),
+        ),
+        _query_one_async(
+            """
+            /* v13:dq_drives */
+            SELECT COUNT(*) FILTER (WHERE d.end_date IS NULL) AS unclosed_drives,
+                   COUNT(*) FILTER (WHERE d.end_date IS NULL
+                                      AND COALESCE(d.distance, 0) <= 0) AS empty_unclosed_drives,
+                   COUNT(*) FILTER (WHERE d.end_date IS NOT NULL
+                                      AND d.distance IS NOT NULL AND d.distance <= 0) AS zero_distance_drives,
+                   COUNT(*) FILTER (WHERE d.end_date IS NOT NULL AND d.distance > 0
+                                      AND (d.start_ideal_range_km IS NULL OR d.end_ideal_range_km IS NULL)) AS missing_range_drives,
+                   COUNT(*) FILTER (WHERE d.end_date IS NOT NULL AND d.distance > 0
+                                      AND (d.start_address_id IS NULL OR d.end_address_id IS NULL)) AS missing_address_drives,
+                   COUNT(*) FILTER (WHERE d.end_date IS NOT NULL AND d.duration_min < 0) AS negative_duration_drives
+            FROM drives d
+            WHERE d.car_id = %s
+            """,
+            (effective_car_id,),
+        ),
+        _query_one_async(
+            """
+            /* v13:dq_freshness */
+            SELECT
+                (SELECT MAX(date) FROM positions WHERE car_id = %s) AS last_position_at,
+                (SELECT MAX(start_date) FROM drives WHERE car_id = %s) AS last_drive_at,
+                (SELECT MAX(start_date) FROM charging_processes WHERE car_id = %s) AS last_charge_at
+            """,
+            (effective_car_id, effective_car_id, effective_car_id),
+        ),
+    ])
+    unclosed_samples, missing_cost_samples, drive_samples = await _gather_queries([
+        _query_async(
+            """
+            /* v13:dq_unclosed_samples */
+            SELECT id, start_date
+            FROM charging_processes
+            WHERE car_id = %s AND end_date IS NULL
+            ORDER BY start_date ASC
+            LIMIT 10
+            """,
+            (effective_car_id,),
+        ),
+        _query_async(
+            """
+            /* v13:dq_missing_cost_samples */
+            SELECT id, start_date
+            FROM charging_processes
+            WHERE car_id = %s AND end_date IS NOT NULL AND cost IS NULL
+            ORDER BY start_date DESC
+            LIMIT 10
+            """,
+            (effective_car_id,),
+        ),
+        _query_async(
+            """
+            /* v13:dq_drive_samples */
+            SELECT id, start_date, distance, start_ideal_range_km, end_ideal_range_km,
+                   start_address_id, end_address_id, end_date, duration_min
+            FROM drives
+            WHERE car_id = %s
+              AND (end_date IS NULL
+                   OR start_ideal_range_km IS NULL OR end_ideal_range_km IS NULL
+                   OR start_address_id IS NULL OR end_address_id IS NULL
+                   OR duration_min < 0
+                   OR (distance IS NOT NULL AND distance <= 0))
+            ORDER BY start_date DESC
+            LIMIT 10
+            """,
+            (effective_car_id,),
+        ),
+    ])
+    charging = charging or {}
+    sample_summary = sample_summary or {}
+    drives = drives or {}
+    freshness = freshness or {}
+    unclosed_samples = unclosed_samples or []
+    missing_cost_samples = missing_cost_samples or []
+    drive_samples = drive_samples or []
+
+    missing_cost_kwh = round(float(charging.get("missing_cost_kwh") or 0), 1)
+    metrics = {
+        "unclosed_charges": int(charging.get("unclosed_charges") or 0),
+        "stale_unclosed_charges": int(charging.get("stale_unclosed_charges") or 0),
+        "oldest_unclosed_charge_at": _fmt_ts(charging.get("oldest_unclosed_start")),
+        "missing_charge_cost": int(charging.get("missing_charge_cost") or 0),
+        "missing_cost_kwh": missing_cost_kwh,
+        "missing_charge_energy": int(charging.get("missing_charge_energy") or 0),
+        "missing_charge_soc": int(charging.get("missing_charge_soc") or 0),
+        "charges_without_samples": int(sample_summary.get("charges_without_samples") or 0),
+        "unclosed_drives": int(drives.get("unclosed_drives") or 0),
+        "empty_unclosed_drives": int(drives.get("empty_unclosed_drives") or 0),
+        "zero_distance_drives": int(drives.get("zero_distance_drives") or 0),
+        "missing_range_drives": int(drives.get("missing_range_drives") or 0),
+        "missing_address_drives": int(drives.get("missing_address_drives") or 0),
+        "negative_duration_drives": int(drives.get("negative_duration_drives") or 0),
+        "last_position_at": _fmt_ts(freshness.get("last_position_at")),
+        "last_drive_at": _fmt_ts(freshness.get("last_drive_at")),
+        "last_charge_at": _fmt_ts(freshness.get("last_charge_at")),
+    }
+
+    unclosed_ids = [r.get("id") for r in unclosed_samples if r.get("id") is not None]
+    missing_cost_ids = [r.get("id") for r in missing_cost_samples if r.get("id") is not None]
+    missing_range_ids = [
+        r.get("id") for r in drive_samples
+        if r.get("id") is not None and r.get("end_date") is not None
+        and float(r.get("distance") or 0) > 0 and (
+            r.get("start_ideal_range_km") is None or r.get("end_ideal_range_km") is None)
+    ]
+    missing_address_ids = [
+        r.get("id") for r in drive_samples
+        if r.get("id") is not None and r.get("end_date") is not None
+        and float(r.get("distance") or 0) > 0 and (
+            r.get("start_address_id") is None or r.get("end_address_id") is None)
+    ]
+    zero_distance_ids = [
+        r.get("id") for r in drive_samples
+        if r.get("id") is not None and r.get("end_date") is not None
+        and r.get("distance") is not None and float(r.get("distance")) <= 0
+    ]
+    unclosed_drive_ids = [
+        r.get("id") for r in drive_samples
+        if r.get("id") is not None and r.get("end_date") is None
+    ]
+    negative_duration_ids = [
+        r.get("id") for r in drive_samples
+        if r.get("id") is not None and r.get("end_date") is not None
+        and r.get("duration_min") is not None
+        and float(r.get("duration_min")) < 0
+    ]
+
+    issues: list[dict] = []
+    if metrics["unclosed_charges"] > 0:
+        stale = metrics["stale_unclosed_charges"]
+        issues.append({
+            "severity": "critical" if stale > 0 else "warning",
+            "code": "unclosed_charges",
+            "title": "存在未结束的充电记录",
+            "message": (
+                f"发现 {metrics['unclosed_charges']} 条未结束充电记录，其中 {stale} 条已超过 "
+                f"{ALERT_CHARGE_STUCK_HOURS} 小时；最早开始于 {metrics['oldest_unclosed_charge_at'] or '未知'}。"
+            ),
+            "data": {
+                "count": metrics["unclosed_charges"],
+                "stale_count": stale,
+                "sample_ids": unclosed_ids,
+            },
+        })
+    if metrics["missing_charge_cost"] > 0:
+        est = round(missing_cost_kwh * ELECTRICITY_RATE_RMB, 2)
+        issues.append({
+            "severity": "warning",
+            "code": "missing_charge_cost",
+            "title": "充电费用缺失",
+            "message": (
+                f"发现 {metrics['missing_charge_cost']} 条已结束充电记录缺少费用，"
+                f"涉及 {missing_cost_kwh:.1f} kWh（按默认电价估算约 ¥{est:.2f}）。"
+            ),
+            "data": {
+                "count": metrics["missing_charge_cost"],
+                "missing_cost_kwh": missing_cost_kwh,
+                "estimated_cost_rmb": est,
+                "sample_ids": missing_cost_ids,
+            },
+        })
+    if metrics["missing_charge_energy"] > 0 or metrics["missing_charge_soc"] > 0:
+        issues.append({
+            "severity": "info",
+            "code": "missing_charge_fields",
+            "title": "充电记录字段不完整",
+            "message": (
+                f"缺少充入电量 {metrics['missing_charge_energy']} 条，"
+                f"缺少起止电量 {metrics['missing_charge_soc']} 条。"
+            ),
+            "data": {
+                "missing_charge_energy": metrics["missing_charge_energy"],
+                "missing_charge_soc": metrics["missing_charge_soc"],
+            },
+        })
+    if metrics["charges_without_samples"] > 0:
+        issues.append({
+            "severity": "info",
+            "code": "charges_without_samples",
+            "title": "充电记录缺少采样曲线",
+            "message": f"发现 {metrics['charges_without_samples']} 条充电记录没有任何 charges 采样点。",
+            "data": {"count": metrics["charges_without_samples"]},
+        })
+    if metrics["unclosed_drives"] > 0:
+        empty_unclosed = metrics["empty_unclosed_drives"]
+        non_empty_unclosed = metrics["unclosed_drives"] - empty_unclosed
+        detail = (f"，其中 {empty_unclosed} 条为空行程残留（无里程）"
+                  if empty_unclosed else "")
+        issues.append({
+            "severity": "warning" if non_empty_unclosed > 0 else "info",
+            "code": "unclosed_drives",
+            "title": "存在未结束的行程记录",
+            "message": f"发现 {metrics['unclosed_drives']} 条未结束的行程记录{detail}。",
+            "data": {"count": metrics["unclosed_drives"],
+                     "empty_count": empty_unclosed,
+                     "sample_ids": unclosed_drive_ids},
+        })
+    if metrics["missing_range_drives"] > 0:
+        issues.append({
+            "severity": "info",
+            "code": "missing_range_drives",
+            "title": "行程缺少续航数据",
+            "message": f"发现 {metrics['missing_range_drives']} 条行程缺少起止续航，能耗统计会排除这些行程。",
+            "data": {"count": metrics["missing_range_drives"], "sample_ids": missing_range_ids},
+        })
+    if metrics["missing_address_drives"] > 0:
+        issues.append({
+            "severity": "info",
+            "code": "missing_address_drives",
+            "title": "行程缺少地址关联",
+            "message": f"发现 {metrics['missing_address_drives']} 条行程缺少起点或终点地址。",
+            "data": {"count": metrics["missing_address_drives"], "sample_ids": missing_address_ids},
+        })
+    if metrics["zero_distance_drives"] > 0:
+        issues.append({
+            "severity": "info",
+            "code": "zero_distance_drives",
+            "title": "存在零里程行程",
+            "message": f"发现 {metrics['zero_distance_drives']} 条距离为 0 的行程记录。",
+            "data": {"count": metrics["zero_distance_drives"], "sample_ids": zero_distance_ids},
+        })
+    if metrics["negative_duration_drives"] > 0:
+        issues.append({
+            "severity": "warning",
+            "code": "negative_duration_drives",
+            "title": "行程时长为负",
+            "message": f"发现 {metrics['negative_duration_drives']} 条时长为负的异常行程。",
+            "data": {"count": metrics["negative_duration_drives"], "sample_ids": negative_duration_ids},
+        })
+    if not freshness.get("last_position_at"):
+        issues.append({
+            "severity": "warning",
+            "code": "no_telemetry_data",
+            "title": "缺少位置遥测数据",
+            "message": "未找到该车辆的任何 positions 遥测记录。",
+            "data": {},
+        })
+
+    issues = _sort_alerts(issues)
+    counts = {
+        "critical": sum(1 for i in issues if i["severity"] == "critical"),
+        "warning": sum(1 for i in issues if i["severity"] == "warning"),
+        "info": sum(1 for i in issues if i["severity"] == "info"),
+    }
+    ok = counts["critical"] == 0 and counts["warning"] == 0
+    status_text = (
+        "All data quality checks passed." if ok
+        else f"{counts['critical']} critical, {counts['warning']} warning, {counts['info']} info"
+    )
+    result = {
+        "car_id": effective_car_id,
+        "checked_at": now.isoformat(),
+        "ok": ok,
+        "counts": counts,
+        "metrics": metrics,
+        "issues": issues,
         "status_text": status_text,
     }
     return json.dumps(result, ensure_ascii=False, indent=2)
@@ -8150,97 +8514,139 @@ async def _records_book_data(effective_car_id: int, year: int | None) -> dict:
         d_cond = c_cond = ""
         extra = ()
 
-    drive_ext = await _query_one_async(
-        f"""
-        /* v13:records_drive_extremes */
-        SELECT d.id, d.distance, d.speed_max, d.start_date,
-               (SELECT display_name FROM addresses WHERE id = d.start_address_id) AS from_name,
-               (SELECT display_name FROM addresses WHERE id = d.end_address_id) AS to_name
-        FROM drives d
-        WHERE d.car_id = %s {d_cond}
-        ORDER BY d.distance DESC NULLS LAST
-        LIMIT 1
-        """,
-        (effective_car_id,) + extra,
-    ) or {}
-    top_speed = await _query_one_async(
-        f"""
-        /* v13:records_top_speed */
-        SELECT d.speed_max, d.start_date
-        FROM drives d
-        WHERE d.car_id = %s {d_cond} AND d.speed_max IS NOT NULL
-        ORDER BY d.speed_max DESC
-        LIMIT 1
-        """,
-        (effective_car_id,) + extra,
-    ) or {}
-    daily_max = await _query_one_async(
-        f"""
-        /* v13:records_daily_max */
-        SELECT ((d.start_date AT TIME ZONE 'UTC') AT TIME ZONE %s)::date AS local_date,
-               SUM(d.distance) AS km,
-               SUM(d.duration_min) AS duration_min,
-               COUNT(*) AS trips
-        FROM drives d
-        WHERE d.car_id = %s {d_cond}
-        GROUP BY 1
-        ORDER BY km DESC NULLS LAST
-        LIMIT 1
-        """,
-        (TIMEZONE, effective_car_id) + extra,
-    ) or {}
     elev_cond = "AND date >= %s AND date < %s" if year is not None else ""
-    elev = await _query_one_async(
-        f"""
-        /* v13:records_elevation */
-        SELECT MAX(elevation) AS max_elevation_m, MIN(elevation) AS min_elevation_m
-        FROM positions
-        WHERE car_id = %s {elev_cond}
-          AND elevation BETWEEN -500 AND 6000
-        """,
-        (effective_car_id,) + extra,
-    ) or {}
-    temp_ext = await _query_one_async(
-        f"""
-        /* v13:records_temp_extremes */
-        SELECT MIN(d.outside_temp_avg) AS coldest_c,
-               MAX(d.outside_temp_avg) AS hottest_c
-        FROM drives d
-        WHERE d.car_id = %s {d_cond}
-          AND d.outside_temp_avg IS NOT NULL AND d.distance > 0
-        """,
-        (effective_car_id,) + extra,
-    ) or {}
-    charge_ext = await _query_one_async(
-        f"""
-        /* v13:records_charge_extremes */
-        SELECT
-            (SELECT cp.charge_energy_added FROM charging_processes cp
-             WHERE cp.car_id = %s AND cp.end_date IS NOT NULL {c_cond}
-             ORDER BY cp.charge_energy_added DESC NULLS LAST LIMIT 1) AS max_charge_kwh,
-            (SELECT MAX(cp.cost) FROM charging_processes cp
-             WHERE cp.car_id = %s AND cp.end_date IS NOT NULL {c_cond}
-               AND cp.cost IS NOT NULL) AS max_cost,
-            (SELECT MIN(cp.cost) FROM charging_processes cp
-             WHERE cp.car_id = %s AND cp.end_date IS NOT NULL {c_cond}
-               AND cp.cost IS NOT NULL AND cp.cost > 0) AS min_cost
-        """,
-        (effective_car_id,) + extra + (effective_car_id,) + extra + (effective_car_id,) + extra,
-    ) or {}
-    daily_charges = await _query_one_async(
-        f"""
-        /* v13:records_daily_charges */
-        SELECT ((cp.start_date AT TIME ZONE 'UTC') AT TIME ZONE %s)::date AS local_date,
-               COUNT(*) AS charges
-        FROM charging_processes cp
-        WHERE cp.car_id = %s AND cp.end_date IS NOT NULL {c_cond}
-        GROUP BY 1
-        ORDER BY charges DESC
-        LIMIT 1
-        """,
-        (TIMEZONE, effective_car_id) + extra,
-    ) or {}
-    single_charge = await _longest_single_charge_data(effective_car_id, start_iso, end_iso)
+    (
+        drive_ext, top_speed, daily_max, elev, temp_ext,
+        charge_ext, daily_charges, single_charge,
+    ) = await _gather_queries([
+        _query_one_async(
+            f"""
+            /* v13:records_drive_extremes */
+            SELECT d.id, d.distance, d.speed_max, d.start_date,
+                   (SELECT display_name FROM addresses WHERE id = d.start_address_id) AS from_name,
+                   (SELECT display_name FROM addresses WHERE id = d.end_address_id) AS to_name
+            FROM drives d
+            WHERE d.car_id = %s {d_cond}
+            ORDER BY d.distance DESC NULLS LAST
+            LIMIT 1
+            """,
+            (effective_car_id,) + extra,
+        ),
+        _query_one_async(
+            f"""
+            /* v13:records_top_speed */
+            SELECT d.speed_max, d.start_date
+            FROM drives d
+            WHERE d.car_id = %s {d_cond} AND d.speed_max IS NOT NULL
+            ORDER BY d.speed_max DESC
+            LIMIT 1
+            """,
+            (effective_car_id,) + extra,
+        ),
+        _query_one_async(
+            f"""
+            /* v13:records_daily_max */
+            SELECT ((d.start_date AT TIME ZONE 'UTC') AT TIME ZONE %s)::date AS local_date,
+                   SUM(d.distance) AS km,
+                   SUM(d.duration_min) AS duration_min,
+                   COUNT(*) AS trips
+            FROM drives d
+            WHERE d.car_id = %s {d_cond}
+            GROUP BY 1
+            ORDER BY km DESC NULLS LAST
+            LIMIT 1
+            """,
+            (TIMEZONE, effective_car_id) + extra,
+        ),
+        _query_one_async(
+            f"""
+            /* v13:records_elevation */
+            SELECT MAX(elevation) AS max_elevation_m,
+                   MIN(elevation) AS min_elevation_m,
+                   (ARRAY_AGG(date ORDER BY elevation DESC)
+                    FILTER (WHERE elevation IS NOT NULL))[1] AS max_elevation_date,
+                   (ARRAY_AGG(date ORDER BY elevation ASC)
+                    FILTER (WHERE elevation IS NOT NULL))[1] AS min_elevation_date
+            FROM positions
+            WHERE car_id = %s {elev_cond}
+              AND elevation BETWEEN -500 AND 6000
+            """,
+            (effective_car_id,) + extra,
+        ),
+        _query_one_async(
+            f"""
+            /* v13:records_temp_extremes */
+            SELECT MIN(d.outside_temp_avg) AS coldest_c,
+                   MAX(d.outside_temp_avg) AS hottest_c,
+                   (ARRAY_AGG(d.start_date ORDER BY d.outside_temp_avg ASC))[1] AS coldest_date,
+                   (ARRAY_AGG(d.start_date ORDER BY d.outside_temp_avg DESC))[1] AS hottest_date
+            FROM drives d
+            WHERE d.car_id = %s {d_cond}
+              AND d.outside_temp_avg IS NOT NULL AND d.distance > 0
+            """,
+            (effective_car_id,) + extra,
+        ),
+        _query_one_async(
+            f"""
+            /* v13:records_charge_extremes */
+            SELECT mc.charge_energy_added AS max_charge_kwh,
+                   mc.start_date AS max_charge_date,
+                   mc.id AS max_charge_id,
+                   hi.cost AS max_cost,
+                   hi.start_date AS max_cost_date,
+                   hi.id AS max_cost_id,
+                   lo.cost AS min_cost,
+                   lo.start_date AS min_cost_date,
+                   lo.id AS min_cost_id
+            FROM (SELECT 1) x
+            LEFT JOIN LATERAL (
+                SELECT cp.id, cp.charge_energy_added, cp.start_date
+                FROM charging_processes cp
+                WHERE cp.car_id = %s AND cp.end_date IS NOT NULL {c_cond}
+                ORDER BY cp.charge_energy_added DESC NULLS LAST
+                LIMIT 1
+            ) mc ON true
+            LEFT JOIN LATERAL (
+                SELECT cp.id, cp.cost, cp.start_date
+                FROM charging_processes cp
+                WHERE cp.car_id = %s AND cp.end_date IS NOT NULL {c_cond}
+                  AND cp.cost IS NOT NULL
+                ORDER BY cp.cost DESC
+                LIMIT 1
+            ) hi ON true
+            LEFT JOIN LATERAL (
+                SELECT cp.id, cp.cost, cp.start_date
+                FROM charging_processes cp
+                WHERE cp.car_id = %s AND cp.end_date IS NOT NULL {c_cond}
+                  AND cp.cost IS NOT NULL AND cp.cost > 0
+                ORDER BY cp.cost ASC
+                LIMIT 1
+            ) lo ON true
+            """,
+            (effective_car_id,) + extra + (effective_car_id,) + extra + (effective_car_id,) + extra,
+        ),
+        _query_one_async(
+            f"""
+            /* v13:records_daily_charges */
+            SELECT ((cp.start_date AT TIME ZONE 'UTC') AT TIME ZONE %s)::date AS local_date,
+                   COUNT(*) AS charges
+            FROM charging_processes cp
+            WHERE cp.car_id = %s AND cp.end_date IS NOT NULL {c_cond}
+            GROUP BY 1
+            ORDER BY charges DESC
+            LIMIT 1
+            """,
+            (TIMEZONE, effective_car_id) + extra,
+        ),
+        _longest_single_charge_data(effective_car_id, start_iso, end_iso),
+    ])
+    drive_ext = drive_ext or {}
+    top_speed = top_speed or {}
+    daily_max = daily_max or {}
+    elev = elev or {}
+    temp_ext = temp_ext or {}
+    charge_ext = charge_ext or {}
+    daily_charges = daily_charges or {}
 
     def _num(raw, ndigits=1):
         return round(float(raw), ndigits) if raw is not None else None
@@ -8262,13 +8668,17 @@ async def _records_book_data(effective_car_id: int, year: int | None) -> dict:
          "value": _num(top_speed.get("speed_max")), "unit": "km/h",
          "date": _fmt_record_date(top_speed.get("start_date")), "detail": None},
         {"id": "max_elevation", "title": "最高海拔",
-         "value": _num(elev.get("max_elevation_m")), "unit": "m", "date": None, "detail": None},
+         "value": _num(elev.get("max_elevation_m")), "unit": "m",
+         "date": _fmt_record_date(elev.get("max_elevation_date")), "detail": None},
         {"id": "min_elevation", "title": "最低海拔",
-         "value": _num(elev.get("min_elevation_m")), "unit": "m", "date": None, "detail": None},
+         "value": _num(elev.get("min_elevation_m")), "unit": "m",
+         "date": _fmt_record_date(elev.get("min_elevation_date")), "detail": None},
         {"id": "coldest_drive", "title": "最冷行程",
-         "value": _num(temp_ext.get("coldest_c")), "unit": "°C", "date": None, "detail": None},
+         "value": _num(temp_ext.get("coldest_c")), "unit": "°C",
+         "date": _fmt_record_date(temp_ext.get("coldest_date")), "detail": None},
         {"id": "hottest_drive", "title": "最热行程",
-         "value": _num(temp_ext.get("hottest_c")), "unit": "°C", "date": None, "detail": None},
+         "value": _num(temp_ext.get("hottest_c")), "unit": "°C",
+         "date": _fmt_record_date(temp_ext.get("hottest_date")), "detail": None},
         {"id": "longest_single_charge", "title": "单次充电最远",
          "value": _num(single_charge.get("record_distance_km")) if single_charge else None,
          "unit": "km",
@@ -8276,11 +8686,19 @@ async def _records_book_data(effective_car_id: int, year: int | None) -> dict:
          "detail": single_charge.get("efficiency_comment") if single_charge else None},
         {"id": "max_charge_kwh", "title": "单次充入最多",
          "value": _num(charge_ext.get("max_charge_kwh")), "unit": "kWh",
-         "date": None, "detail": None},
+         "date": _fmt_record_date(charge_ext.get("max_charge_date")),
+         "detail": (f"充电记录 #{charge_ext.get('max_charge_id')}"
+                    if charge_ext.get("max_charge_id") is not None else None)},
         {"id": "most_expensive_charge", "title": "最贵一次充电",
-         "value": _num(charge_ext.get("max_cost"), 2), "unit": "RMB", "date": None, "detail": None},
+         "value": _num(charge_ext.get("max_cost"), 2), "unit": "RMB",
+         "date": _fmt_record_date(charge_ext.get("max_cost_date")),
+         "detail": (f"充电记录 #{charge_ext.get('max_cost_id')}"
+                    if charge_ext.get("max_cost_id") is not None else None)},
         {"id": "cheapest_charge", "title": "最便宜一次充电",
-         "value": _num(charge_ext.get("min_cost"), 2), "unit": "RMB", "date": None, "detail": None},
+         "value": _num(charge_ext.get("min_cost"), 2), "unit": "RMB",
+         "date": _fmt_record_date(charge_ext.get("min_cost_date")),
+         "detail": (f"充电记录 #{charge_ext.get('min_cost_id')}"
+                    if charge_ext.get("min_cost_id") is not None else None)},
         {"id": "most_charges_in_day", "title": "单日最多充电次数",
          "value": int(daily_charges["charges"]) if daily_charges.get("charges") is not None else None,
          "unit": "次", "date": _fmt_local_date(daily_charges.get("local_date")), "detail": None},

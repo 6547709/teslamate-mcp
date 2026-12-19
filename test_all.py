@@ -432,10 +432,10 @@ def _fake_query_one(sql: str, params: tuple = ()):
                 "tpms_pressure_fr": 2.8, "tpms_pressure_rl": 2.8,
                 "tpms_pressure_rr": 2.8}
     if "/* v13:alerts_active_charge */" in s:
-        if "interval '48 hours'" in s:
-            return None
-        return {"id": 42, "start_date": _NOW - timedelta(hours=50),
-                "start_battery_level": 20}
+        return {"unclosed_count": 1, "stale_count": 1, "oldest_id": 42,
+                "oldest_start": _NOW - timedelta(hours=50),
+                "latest_start": _NOW - timedelta(hours=50),
+                "stale_charge_ids": [42]}
     if "/* v13:alerts_last_drive */" in s:
         return {"end_date": _NOW - timedelta(hours=2)}
     if "/* v13:records_drive_extremes */" in s:
@@ -448,11 +448,21 @@ def _fake_query_one(sql: str, params: tuple = ()):
         return {"local_date": "2025-05-01", "km": 420.0,
                 "duration_min": 360, "trips": 4}
     if "/* v13:records_elevation */" in s:
-        return {"max_elevation_m": 1500.0, "min_elevation_m": 5.0}
+        return {"max_elevation_m": 1500.0, "min_elevation_m": 5.0,
+                "max_elevation_date": _NOW - timedelta(days=30),
+                "min_elevation_date": _NOW - timedelta(days=20)}
     if "/* v13:records_temp_extremes */" in s:
-        return {"coldest_c": -8.0, "hottest_c": 40.0}
+        return {"coldest_c": -8.0, "hottest_c": 40.0,
+                "coldest_date": _NOW - timedelta(days=10),
+                "hottest_date": _NOW - timedelta(days=9)}
     if "/* v13:records_charge_extremes */" in s:
-        return {"max_charge_kwh": 80.0, "max_cost": 120.0, "min_cost": 5.0}
+        return {"max_charge_kwh": 80.0, "max_cost": 120.0, "min_cost": 5.0,
+                "max_charge_date": _NOW - timedelta(days=8),
+                "max_charge_id": 11,
+                "max_cost_date": _NOW - timedelta(days=7),
+                "max_cost_id": 12,
+                "min_cost_date": _NOW - timedelta(days=6),
+                "min_cost_id": 13}
     if "/* v13:records_daily_charges */" in s:
         return {"local_date": "2025-06-02", "charges": 3}
     if "/* v13:drive_meta */" in s:
@@ -2760,10 +2770,293 @@ def test_openmeteo_weather():
         tesla.WEATHER_PROVIDER, tesla.QWEATHER_ENABLED = saved_wp, saved_qw
 
 
+def test_quality_fixes():
+    print("\n[Layer 5] Quality and performance fixes")
+    import json as _json
+    saved_q, saved_q1 = tesla._query_async, tesla._query_one_async
+    seen: dict = {}
+
+    # ---- Annual review cost estimation -----------------------------------
+    async def _q_annual(sql, params=()):
+        s = " ".join(sql.lower().split())
+        if "v13:annual_drives" in s:
+            return [{"month": "2025-01-01", "trips": 2, "km": 100.0,
+                     "valid_km": 100.0, "duration_min": 60, "active_days": 2,
+                     "range_delta": 15.0, "excluded_drives": 0}]
+        if "v13:annual_charging" in s:
+            seen["annual_charging_sql"] = s
+            seen["annual_charging_params"] = params
+            return [{"month": "2025-01-01", "sessions": 2, "kwh": 80.0,
+                     "cost": 54.0, "cost_missing": 1,
+                     "avg_start_soc": 30.0, "avg_end_soc": 80.0}]
+        if "v13:annual_top_dest" in s:
+            return []
+        return []
+
+    async def _q1_annual(sql, params=()):
+        s = " ".join(sql.lower().split())
+        if "v13:annual_extremes" in s:
+            return {}
+        if "v13:annual_prev" in s:
+            seen["annual_prev_sql"] = s
+            seen["annual_prev_params"] = params
+            return {"km": 90.0, "trips": 2, "charge_kwh": 70.0, "charge_cost": 45.0}
+        return None
+
+    try:
+        tesla._query_async, tesla._query_one_async = _q_annual, _q1_annual
+        _ar = asyncio.run(tesla._annual_review_data(1, 2025))
+    finally:
+        tesla._query_async, tesla._query_one_async = saved_q, saved_q1
+    check("quality annual_review estimates missing cost",
+          "coalesce(cp.cost" in seen.get("annual_charging_sql", "")
+          and "cost_missing" in seen.get("annual_charging_sql", "")
+          and tesla.ELECTRICITY_RATE_RMB in seen.get("annual_charging_params", ())
+          and "coalesce(cost" in seen.get("annual_prev_sql", ""),
+          f"sql={seen.get('annual_charging_sql', '')[:200]} prev={seen.get('annual_prev_sql', '')[:200]}")
+    check("quality annual_review exposes cost_estimated flag",
+          _ar.get("summary", {}).get("cost_estimated") is True
+          and any(m.get("cost_estimated") for m in _ar.get("monthly", [])),
+          str(_ar.get("summary", {}).get("cost_estimated")))
+
+    # ---- Charging vintage uses position_id join --------------------------
+    async def _q1_vintage(sql, params=()):
+        seen.setdefault("vintage_sql", []).append(" ".join(sql.lower().split()))
+        return {
+            "id": 42, "start_date": "2026-01-01T10:00:00+00:00",
+            "end_date": "2026-01-01T11:00:00+00:00", "duration_min": 60,
+            "start_battery_level": 20, "end_battery_level": 80,
+            "charge_energy_added": 40.0, "cost": 24.0,
+            "location": "Home", "outside_temp_avg": 12.3,
+        }
+
+    try:
+        tesla._query_one_async = _q1_vintage
+        _vin = _json.loads(asyncio.run(tesla._charging_vintage_compute(1, 42)))
+    finally:
+        tesla._query_one_async = saved_q1
+    _vin_sqls = seen.get("vintage_sql", [])
+    check("quality vintage joins positions by position_id",
+          bool(_vin_sqls)
+          and all("left join positions p on p.id = cp.position_id" in s for s in _vin_sqls)
+          and all("left join lateral ( select outside_temp from positions where car_id = cp.car_id" not in s
+                  for s in _vin_sqls)
+          and _vin.get("charge_id") == 42
+          and _vin.get("outside_temp_c") == 12.3,
+          str(_vin_sqls[:1])[:300])
+
+    # ---- Monthly driving report efficiency uses drive energy -------------
+    async def _q_report(sql, params=()):
+        s = " ".join(sql.lower().split())
+        if "trip_count" in s:
+            seen["report_drive_sql"] = s
+            return [{"trip_count": 10, "total_km": 500.0, "total_min": 300,
+                     "max_single_km": 100.0, "max_speed_kmh": 110.0,
+                     "range_delta": 250.0, "valid_km": 400.0}]
+        if "charge_count" in s:
+            seen["report_charge_sql"] = s
+            seen["report_charge_params"] = params
+            return [{"charge_count": 2, "total_kwh": 100.0,
+                     "total_cost": 50.0, "cost_missing": 0}]
+        if "lead(" in s or "vampire" in s:
+            return []
+        return []
+
+    async def _q1_report(sql, params=()):
+        return None
+
+    try:
+        tesla._query_async, tesla._query_one_async = _q_report, _q1_report
+        _mrep = asyncio.run(tesla._monthly_driving_report_compute(1, "2025-01", 0.6))
+    finally:
+        tesla._query_async, tesla._query_one_async = saved_q, saved_q1
+    _kpk = tesla._get_car_config(1)["kwh_per_km"]
+    _exp_wh = round(250.0 * _kpk * 1000.0 / 400.0, 1)
+    check("quality monthly_driving_report uses drive efficiency",
+          "range_delta" in seen.get("report_drive_sql", "")
+          and "valid_km" in seen.get("report_drive_sql", "")
+          and f"[{_exp_wh:.0f}] Wh/km" in _mrep
+          and "[200] Wh/km" not in _mrep,
+          _mrep[:260])
+    check("quality monthly_driving_report estimates missing cost",
+          "coalesce(cost" in seen.get("report_charge_sql", "")
+          and tesla.ELECTRICITY_RATE_RMB in seen.get("report_charge_params", ()),
+          str(seen.get("report_charge_params")))
+
+    # ---- Alerts report all unclosed charging sessions --------------------
+    async def _q_alerts(sql, params=()):
+        return []
+
+    async def _q1_alerts(sql, params=()):
+        s = " ".join(sql.lower().split())
+        if "v13:alerts_latest" in s:
+            return {"battery_level": 70, "ideal_battery_range_km": 300.0,
+                    "date": _NOW, "speed": 0, "latitude": 31.2,
+                    "longitude": 121.4, "is_climate_on": False,
+                    "tpms_pressure_fl": 2.8, "tpms_pressure_fr": 2.8,
+                    "tpms_pressure_rl": 2.8, "tpms_pressure_rr": 2.8}
+        if "v13:alerts_active_charge" in s:
+            seen["alerts_charge_sql"] = s
+            return {"unclosed_count": 3, "stale_count": 2, "oldest_id": 10,
+                    "oldest_start": (_NOW - timedelta(hours=100)).isoformat(),
+                    "latest_start": (_NOW - timedelta(hours=1)).isoformat(),
+                    "stale_charge_ids": [10, 11]}
+        if "v13:alerts_last_drive" in s:
+            return {"end_date": _NOW - timedelta(hours=2)}
+        return None
+
+    try:
+        tesla._query_async, tesla._query_one_async = _q_alerts, _q1_alerts
+        _al_multi = _json.loads(asyncio.run(tesla._alerts_compute(1)))
+    finally:
+        tesla._query_async, tesla._query_one_async = saved_q, saved_q1
+    _stuck = [a for a in _al_multi.get("alerts", []) if a.get("code") == "charge_stuck"]
+    check("quality alerts report multiple unclosed charges",
+          bool(_stuck)
+          and "limit 1" not in seen.get("alerts_charge_sql", "")
+          and _stuck[0].get("data", {}).get("unclosed_count") == 3
+          and _stuck[0].get("data", {}).get("stale_count") == 2
+          and _stuck[0].get("data", {}).get("stale_charge_ids") == [10, 11]
+          and "2" in _stuck[0].get("message", "") and "#10" in _stuck[0].get("message", ""),
+          str(_stuck))
+
+    # ---- Records book dates + parallel queries ---------------------------
+    async def _q1_records(sql, params=()):
+        s = " ".join(sql.lower().split())
+        if "v13:records_drive_extremes" in s:
+            return {"id": 10, "distance": 320.0, "speed_max": 165.0,
+                    "start_date": _NOW - timedelta(days=5),
+                    "from_name": "Home", "to_name": "Office"}
+        if "v13:records_top_speed" in s:
+            return {"speed_max": 165.0, "start_date": _NOW - timedelta(days=4)}
+        if "v13:records_daily_max" in s:
+            return {"local_date": "2025-05-01", "km": 420.0,
+                    "duration_min": 360, "trips": 4}
+        if "v13:records_elevation" in s:
+            return {"max_elevation_m": 1500.0, "min_elevation_m": 5.0,
+                    "max_elevation_date": _NOW - timedelta(days=30),
+                    "min_elevation_date": _NOW - timedelta(days=20)}
+        if "v13:records_temp_extremes" in s:
+            return {"coldest_c": -8.0, "hottest_c": 40.0,
+                    "coldest_date": _NOW - timedelta(days=10),
+                    "hottest_date": _NOW - timedelta(days=9)}
+        if "v13:records_charge_extremes" in s:
+            return {"max_charge_kwh": 80.0, "max_cost": 120.0, "min_cost": 5.0,
+                    "max_charge_date": _NOW - timedelta(days=8),
+                    "max_cost_date": _NOW - timedelta(days=7),
+                    "min_cost_date": _NOW - timedelta(days=6)}
+        if "v13:records_daily_charges" in s:
+            return {"local_date": "2025-06-02", "charges": 3}
+        if "charge_windows" in s:
+            return {"charge_id": 1, "charge_end": _NOW - timedelta(days=3),
+                    "next_charge_start": _NOW - timedelta(days=2),
+                    "start_battery": 80, "arrival_battery": 20,
+                    "total_distance_km": 300.0,
+                    "trip_start": _NOW - timedelta(days=2, hours=1)}
+        return None
+
+    async def _q_records(sql, params=()):
+        return []
+
+    try:
+        tesla._query_async, tesla._query_one_async = _q_records, _q1_records
+        _rb = asyncio.run(tesla._records_book_data(1, 2025))
+    finally:
+        tesla._query_async, tesla._query_one_async = saved_q, saved_q1
+    _rb_dates = {r["id"]: r.get("date") for r in _rb.get("records", [])}
+    check("quality records_book includes dates for all records",
+          "_gather_queries" in inspect.getsource(tesla._records_book_data)
+          and all(_rb_dates.get(k) is not None for k in (
+              "max_elevation", "min_elevation", "coldest_drive", "hottest_drive",
+              "max_charge_kwh", "most_expensive_charge", "cheapest_charge")),
+          str(_rb_dates))
+
+    # ---- Data quality diagnostic tool ------------------------------------
+    async def _q1_dq(sql, params=()):
+        s = " ".join(sql.lower().split())
+        if "v13:dq_charging" in s:
+            return {"unclosed_charges": 2, "stale_unclosed_charges": 1,
+                    "oldest_unclosed_start": _NOW - timedelta(hours=100),
+                    "missing_charge_cost": 3, "missing_cost_kwh": 120.0,
+                    "missing_charge_energy": 1, "missing_charge_soc": 2}
+        if "v13:dq_charge_samples" in s:
+            return {"charges_without_samples": 4}
+        if "v13:dq_drives" in s:
+            return {"unclosed_drives": 0, "zero_distance_drives": 1,
+                    "missing_range_drives": 2, "missing_address_drives": 1,
+                    "negative_duration_drives": 0}
+        if "v13:dq_freshness" in s:
+            return {"last_position_at": _NOW, "last_drive_at": _NOW - timedelta(hours=2),
+                    "last_charge_at": _NOW - timedelta(days=1)}
+        return None
+
+    async def _q_dq(sql, params=()):
+        s = " ".join(sql.lower().split())
+        if "v13:dq_unclosed_samples" in s:
+            return [{"id": 101, "start_date": _NOW - timedelta(hours=100)},
+                    {"id": 102, "start_date": _NOW - timedelta(hours=30)}]
+        if "v13:dq_missing_cost_samples" in s:
+            return [{"id": 201, "start_date": _NOW - timedelta(days=5)}]
+        if "v13:dq_drive_samples" in s:
+            return [{"id": 301, "start_date": _NOW - timedelta(days=2),
+                     "distance": 10.0, "start_ideal_range_km": None,
+                     "end_ideal_range_km": 10.0, "start_address_id": 1,
+                     "end_address_id": None, "end_date": _NOW - timedelta(days=2),
+                     "duration_min": 10}]
+        return []
+
+    try:
+        tesla._query_async, tesla._query_one_async = _q_dq, _q1_dq
+        _dq = _json.loads(asyncio.run(tesla._data_quality_compute(1)))
+    finally:
+        tesla._query_async, tesla._query_one_async = saved_q, saved_q1
+    _dq_codes = {i.get("code") for i in _dq.get("issues", [])}
+    _dq_metrics = _dq.get("metrics", {})
+    check("quality data_quality reports issues and samples",
+          _dq.get("ok") is False
+          and _dq_metrics.get("unclosed_charges") == 2
+          and _dq_metrics.get("missing_charge_cost") == 3
+          and _dq_metrics.get("charges_without_samples") == 4
+          and {"unclosed_charges", "missing_charge_cost",
+               "charges_without_samples", "missing_range_drives",
+               "missing_address_drives", "zero_distance_drives"} <= _dq_codes
+          and any(101 in i.get("data", {}).get("sample_ids", [])
+                  for i in _dq.get("issues", []) if i.get("code") == "unclosed_charges"),
+          str(_dq)[:400])
+
+    async def _q1_dq_ok(sql, params=()):
+        s = " ".join(sql.lower().split())
+        if "v13:dq_charging" in s:
+            return {"unclosed_charges": 0, "stale_unclosed_charges": 0,
+                    "oldest_unclosed_start": None, "missing_charge_cost": 0,
+                    "missing_cost_kwh": 0.0, "missing_charge_energy": 0,
+                    "missing_charge_soc": 0}
+        if "v13:dq_charge_samples" in s:
+            return {"charges_without_samples": 0}
+        if "v13:dq_drives" in s:
+            return {"unclosed_drives": 0, "zero_distance_drives": 0,
+                    "missing_range_drives": 0, "missing_address_drives": 0,
+                    "negative_duration_drives": 0}
+        if "v13:dq_freshness" in s:
+            return {"last_position_at": _NOW, "last_drive_at": _NOW,
+                    "last_charge_at": _NOW}
+        return None
+
+    try:
+        tesla._query_async, tesla._query_one_async = _q_dq, _q1_dq_ok
+        _dq_ok = _json.loads(asyncio.run(tesla._data_quality_compute(1)))
+    finally:
+        tesla._query_async, tesla._query_one_async = saved_q, saved_q1
+    check("quality data_quality clean data -> ok",
+          _dq_ok.get("ok") is True and _dq_ok.get("issues") == [],
+          str(_dq_ok)[:300])
+
+
 def main():
     test_unit()
     test_v13_features()
     test_openmeteo_weather()
+    test_quality_fixes()
     asyncio.run(test_tools())
     asyncio.run(test_error_paths())
     test_review_fixes()
