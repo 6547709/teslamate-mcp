@@ -105,7 +105,7 @@ import math
 import os
 import sys
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -580,6 +580,17 @@ LIMIT_VAMPIRE_DRAIN      = int(os.environ.get("TESLA_LIMIT_VAMPIRE_DRAIN", "50")
 # caller asking for a multi-year window pulls every drive in the DB and
 # blows up the MCP payload / response time.
 LIMIT_NARRATIVE          = int(os.environ.get("TESLA_LIMIT_NARRATIVE", "500"))
+LIMIT_DRIVE_DETAIL_POINTS = int(os.environ.get("TESLA_LIMIT_DRIVE_DETAIL_POINTS", "200"))
+LIMIT_CURVE_ROWS         = int(os.environ.get("TESLA_LIMIT_CURVE_ROWS", "2000"))
+LIMIT_SLEEP_STATES       = int(os.environ.get("TESLA_LIMIT_SLEEP_STATES", "2000"))
+LIMIT_CHARGING_STABILITY_ROWS = int(os.environ.get("TESLA_LIMIT_CHARGING_STABILITY_ROWS", "5000"))
+LIMIT_ROUTE_DRIVES       = int(os.environ.get("TESLA_LIMIT_ROUTE_DRIVES", "1000"))
+LIMIT_TRIP_STITCH        = int(os.environ.get("TESLA_LIMIT_TRIP_STITCH", "1000"))
+ALERT_LOW_BATTERY_PCT    = int(os.environ.get("TESLA_ALERT_LOW_BATTERY_PCT", "15"))
+ALERT_VAMPIRE_PCT        = float(os.environ.get("TESLA_ALERT_VAMPIRE_PCT", "5"))
+ALERT_CHARGE_STUCK_HOURS = float(os.environ.get("TESLA_ALERT_CHARGE_STUCK_HOURS", "24"))
+ALERT_PARKED_DAYS        = float(os.environ.get("TESLA_ALERT_PARKED_DAYS", "7"))
+SLEEP_GOOD_RATIO         = float(os.environ.get("TESLA_SLEEP_GOOD_RATIO", "70"))
 
 mcp = FastMCP(
     name="teslamate-mcp",
@@ -597,6 +608,95 @@ mcp = FastMCP(
 def _utcnow() -> datetime:
     """Return current UTC time as a timezone-aware datetime."""
     return datetime.now(timezone.utc)
+
+
+def _year_bounds_tz(year: int) -> tuple[datetime, datetime]:
+    """Return [Jan 1, next Jan 1) for `year` in USER_TZ, converted to UTC.
+
+    For the current local year the end is capped at now so partial-year
+    aggregations never include future timestamps.
+    """
+    start = datetime(year, 1, 1, tzinfo=USER_TZ).astimezone(timezone.utc)
+    end = datetime(year + 1, 1, 1, tzinfo=USER_TZ).astimezone(timezone.utc)
+    if year == _utcnow().astimezone(USER_TZ).year:
+        end = min(end, _utcnow())
+    return start, end
+
+
+def _drive_kwh(row: dict, kwh_per_km: float) -> float | None:
+    """Estimate drive energy from ideal-range delta; None if either endpoint is missing."""
+    start_r = row.get("start_ideal_range_km")
+    end_r = row.get("end_ideal_range_km")
+    if start_r is None or end_r is None:
+        return None
+    return (start_r - end_r) * kwh_per_km
+
+
+def _sample_points(rows: list[dict], key_time: str, max_points: int) -> list[dict]:
+    """Evenly downsample rows to at most max_points, preserving first and last."""
+    if max_points <= 0 or len(rows) <= max_points:
+        return list(rows)
+    if max_points == 1:
+        return [rows[0]]
+    n = len(rows)
+    idx = [i * (n - 1) // (max_points - 1) for i in range(max_points)]
+    return [rows[i] for i in idx]
+
+
+def _parse_peak_hours(spec: str) -> list[tuple[int, int]]:
+    """Parse 'HH:MM-HH:MM[,HH:MM-HH:MM...]' into sorted minute ranges.
+
+    Supports wrap-around ranges (e.g. 22:00-08:00 -> [(1320,1440),(0,480)]).
+    """
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError("peak_hours must be a non-empty string like '08:00-22:00'")
+
+    def _to_min(s: str) -> int:
+        parts = s.strip().split(":")
+        if len(parts) != 2:
+            raise ValueError(f"Invalid time '{s}', expected HH:MM")
+        try:
+            h, m = int(parts[0]), int(parts[1])
+        except ValueError:
+            raise ValueError(f"Invalid time '{s}', expected HH:MM")
+        if h < 0 or h > 24 or m < 0 or m > 59 or (h == 24 and m != 0):
+            raise ValueError(f"Invalid time '{s}'")
+        return h * 60 + m
+
+    ranges: list[tuple[int, int]] = []
+    for part in spec.split(","):
+        part = part.strip()
+        if "-" not in part:
+            raise ValueError(f"Invalid peak_hours segment '{part}', expected HH:MM-HH:MM")
+        a, b = part.split("-", 1)
+        start_m, end_m = _to_min(a), _to_min(b)
+        if start_m >= 1440 or start_m == end_m:
+            raise ValueError(f"Invalid peak_hours range '{part}'")
+        if start_m < end_m:
+            ranges.append((start_m, end_m))
+        else:
+            ranges.append((start_m, 1440))
+            if end_m > 0:
+                ranges.append((0, end_m))
+    return ranges
+
+
+def _is_peak_time(local_dt: datetime, ranges: list[tuple[int, int]]) -> bool:
+    """Return True when local_dt's time-of-day falls in any [start, end) minute range."""
+    m = local_dt.hour * 60 + local_dt.minute
+    return any(start <= m < end for start, end in ranges)
+
+
+def _escape_xml(text: str) -> str:
+    """Escape text for inclusion in XML/SVG content or attributes."""
+    return (
+        str(text)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&apos;")
+    )
 
 
 def _parse_date(date_str: str | None, default: datetime | None = None) -> datetime | None:

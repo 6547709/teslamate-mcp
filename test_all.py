@@ -20,7 +20,7 @@ import os
 import re
 import sys
 import traceback
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 
 # -- Configure env BEFORE importing tesla so module-level config picks it up.
 os.environ.setdefault("TESLAMATE_DB_HOST", "localhost")
@@ -1032,8 +1032,73 @@ def test_single_flight():
     asyncio.run(_test_single_flight_async())
 
 
+def test_v13_features():
+    print("\n[Layer 1b] v1.3 new feature tests")
+
+    # ---- Task 2: shared limits + pure helpers ----
+    for _name, _expected in [
+        ("LIMIT_DRIVE_DETAIL_POINTS", 200),
+        ("LIMIT_CURVE_ROWS", 2000),
+        ("LIMIT_SLEEP_STATES", 2000),
+        ("LIMIT_CHARGING_STABILITY_ROWS", 5000),
+        ("LIMIT_ROUTE_DRIVES", 1000),
+        ("LIMIT_TRIP_STITCH", 1000),
+    ]:
+        _val = getattr(tesla, _name, None)
+        check(f"v1.3 {_name} default == {_expected}",
+              isinstance(_val, int) and _val == _expected, f"got {_val!r}")
+    for _name, _expected in [
+        ("ALERT_LOW_BATTERY_PCT", 15),
+        ("ALERT_VAMPIRE_PCT", 5),
+        ("ALERT_CHARGE_STUCK_HOURS", 24),
+        ("ALERT_PARKED_DAYS", 7),
+        ("SLEEP_GOOD_RATIO", 70),
+    ]:
+        _val = getattr(tesla, _name, None)
+        check(f"v1.3 {_name} default == {_expected}",
+              _val == _expected, f"got {_val!r}")
+
+    check("v1.3 _drive_kwh computes from range delta",
+          tesla._drive_kwh({"start_ideal_range_km": 400, "end_ideal_range_km": 350}, 0.15) == 7.5)
+    check("v1.3 _drive_kwh missing endpoint -> None",
+          tesla._drive_kwh({"start_ideal_range_km": 400}, 0.15) is None)
+    check("v1.3 _drive_kwh null endpoint -> None",
+          tesla._drive_kwh({"start_ideal_range_km": None, "end_ideal_range_km": 350}, 0.15) is None)
+
+    _rows = [{"t": i} for i in range(10)]
+    _sampled = tesla._sample_points(_rows, "t", 5)
+    check("v1.3 _sample_points keeps first/last and count",
+          len(_sampled) == 5 and _sampled[0]["t"] == 0 and _sampled[-1]["t"] == 9,
+          f"got {[r['t'] for r in _sampled]}")
+    check("v1.3 _sample_points passthrough when under limit",
+          tesla._sample_points(_rows[:3], "t", 5) == _rows[:3])
+
+    check("v1.3 _parse_peak_hours normal",
+          tesla._parse_peak_hours("08:00-22:00") == [(480, 1320)])
+    check("v1.3 _parse_peak_hours wrap-around",
+          tesla._parse_peak_hours("22:00-08:00") == [(1320, 1440), (0, 480)])
+    try:
+        tesla._parse_peak_hours("25:00-01:00")
+        check("v1.3 _parse_peak_hours invalid raises ValueError", False)
+    except ValueError:
+        check("v1.3 _parse_peak_hours invalid raises ValueError", True)
+    check("v1.3 _is_peak_time boundaries",
+          tesla._is_peak_time(datetime(2026, 1, 1, 8, 0), [(480, 1320)]) is True
+          and tesla._is_peak_time(datetime(2026, 1, 1, 22, 0), [(480, 1320)]) is False)
+
+    check("v1.3 _escape_xml escapes <>&\"",
+          tesla._escape_xml('<a>&"b"') == "&lt;a&gt;&amp;&quot;b&quot;")
+
+    _y0, _y1 = tesla._year_bounds_tz(2025)
+    check("v1.3 _year_bounds_tz 2025 starts at Shanghai midnight",
+          _y0.isoformat() == "2024-12-31T16:00:00+00:00", f"got {_y0.isoformat()}")
+    check("v1.3 _year_bounds_tz 2025 is 365 days",
+          (_y1 - _y0) == timedelta(days=365), f"got {_y1 - _y0}")
+
+
 def main():
     test_unit()
+    test_v13_features()
     asyncio.run(test_tools())
     asyncio.run(test_error_paths())
     test_review_fixes()
