@@ -9416,6 +9416,178 @@ async def _parking_status_compute(effective_car_id: int) -> str:
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 
+# -- v1.3 Fleet Overview -------------------------------------------------------
+
+
+async def _fleet_car_stats(car: dict, cutoff: datetime, end: datetime) -> dict:
+    """Per-car period/lifetime stats for tesla_fleet_overview."""
+    cid = car.get("id")
+    kwh_per_km = _get_car_config(cid)["kwh_per_km"]
+    cutoff_iso, end_iso = cutoff.isoformat(), end.isoformat()
+
+    pd_rows = await _query_async(
+        """
+        /* v13:fleet_period_drives */
+        SELECT COUNT(*) AS trips,
+               COALESCE(SUM(distance), 0) AS km,
+               COALESCE(SUM(duration_min), 0) AS driving_min,
+               COALESCE(SUM(start_ideal_range_km - end_ideal_range_km)
+                        FILTER (WHERE start_ideal_range_km IS NOT NULL
+                                  AND end_ideal_range_km IS NOT NULL), 0) AS range_delta_km
+        FROM drives
+        WHERE car_id = %s AND end_date IS NOT NULL
+          AND start_date >= %s AND start_date < %s
+        """,
+        (cid, cutoff_iso, end_iso),
+    )
+    pc_rows = await _query_async(
+        """
+        /* v13:fleet_period_charging */
+        SELECT COUNT(*) AS sessions,
+               COALESCE(SUM(charge_energy_added), 0) AS charge_kwh,
+               COALESCE(SUM(cost), 0) AS charge_cost
+        FROM charging_processes
+        WHERE car_id = %s AND end_date IS NOT NULL
+          AND start_date >= %s AND start_date < %s
+        """,
+        (cid, cutoff_iso, end_iso),
+    )
+    lt_rows = await _query_async(
+        """
+        /* v13:fleet_lifetime */
+        SELECT (SELECT COALESCE(SUM(distance), 0) FROM drives
+                WHERE car_id = %s AND end_date IS NOT NULL) AS km,
+               (SELECT COUNT(*) FROM charging_processes
+                WHERE car_id = %s) AS charge_sessions,
+               (SELECT COALESCE(SUM(charge_energy_added), 0) FROM charging_processes
+                WHERE car_id = %s) AS charge_kwh,
+               (SELECT COALESCE(SUM(cost), 0) FROM charging_processes
+                WHERE car_id = %s) AS charge_cost
+        """,
+        (cid, cid, cid, cid),
+    )
+    pos_rows = await _query_async(
+        """
+        /* v13:fleet_latest_pos */
+        SELECT battery_level, ideal_battery_range_km
+        FROM positions
+        WHERE car_id = %s
+        ORDER BY id DESC LIMIT 1
+        """,
+        (cid,),
+    )
+
+    pd_row = pd_rows[0] if pd_rows else {}
+    pc_row = pc_rows[0] if pc_rows else {}
+    lt_row = lt_rows[0] if lt_rows else {}
+    pos_row = pos_rows[0] if pos_rows else None
+
+    km = float(pd_row.get("km") or 0)
+    trips = int(pd_row.get("trips") or 0)
+    driving_min = float(pd_row.get("driving_min") or 0)
+    est_kwh = float(pd_row.get("range_delta_km") or 0) * kwh_per_km
+    wh_per_km = round(est_kwh / km * 1000.0, 1) if km > 0 else None
+    charge_cost = float(pc_row.get("charge_cost") or 0)
+    cost_per_km = round(charge_cost / km, 2) if km > 0 else None
+
+    battery_pct = pos_row.get("battery_level") if pos_row else None
+    ideal_km = pos_row.get("ideal_battery_range_km") if pos_row else None
+    if ideal_km is not None and ideal_km > 0:
+        current_range_km = round(float(ideal_km), 1)
+    elif battery_pct is not None:
+        current_range_km = round(
+            _get_car_config(cid)["range_km"] * battery_pct / 100.0, 1)
+    else:
+        current_range_km = None
+
+    return {
+        "car_id": cid,
+        "name": car.get("name") or car.get("model") or f"Car {cid}",
+        "model": car.get("model"),
+        "current_battery_pct": battery_pct,
+        "current_range_km": current_range_km,
+        "period": {
+            "km": round(km, 1),
+            "trips": trips,
+            "driving_min": round(driving_min, 1),
+            "est_kwh": round(est_kwh, 2),
+            "wh_per_km": wh_per_km,
+            "charge_sessions": int(pc_row.get("sessions") or 0),
+            "charge_kwh": round(float(pc_row.get("charge_kwh") or 0), 2),
+            "charge_cost": round(charge_cost, 2),
+            "cost_per_km": cost_per_km,
+        },
+        "lifetime": {
+            "km": round(float(lt_row.get("km") or 0), 1),
+            "charge_sessions": int(lt_row.get("charge_sessions") or 0),
+            "charge_kwh": round(float(lt_row.get("charge_kwh") or 0), 2),
+            "charge_cost": round(float(lt_row.get("charge_cost") or 0), 2),
+        },
+    }
+
+
+@mcp.tool()
+async def tesla_fleet_overview(days: int = 30) -> str:
+    """Multi-car comparison: period/lifetime stats and rankings for all cars.
+
+    Args:
+        days: Look-back window in days (default: 30)
+    """
+    _log.info(f"[TOOL] tesla_fleet_overview called: days={days}")
+    try:
+        days = _validate_days(days)
+    except ValueError as e:
+        return f"❌ {e}"
+    return await _cached_result(
+        _vkey("fleet_overview", days),
+        ttl=600,
+        fn=lambda: _fleet_overview_compute(days),
+    )
+
+
+async def _fleet_overview_compute(days: int) -> str:
+    cars_rows = await _query_async(
+        """
+        /* v13:fleet_cars */
+        SELECT id, name, model, efficiency
+        FROM cars
+        ORDER BY display_priority NULLS LAST, id
+        """,
+        (),
+    )
+    cutoff = _cutoff_from_days(days)
+    end = _utcnow()
+    cars = []
+    for car in cars_rows or []:
+        cars.append(await _fleet_car_stats(car, cutoff, end))
+
+    def _best(key: str, field: str, metric: str, pick_max: bool):
+        candidates = [
+            c for c in cars
+            if c[key].get(field) is not None and c[key][field] > 0
+        ]
+        if not candidates:
+            return None
+        chosen = (max if pick_max else min)(candidates, key=lambda c: c[key][field])
+        return {
+            "car_id": chosen["car_id"],
+            "name": chosen["name"],
+            metric: chosen[key][field],
+        }
+
+    result = {
+        "period_days": days,
+        "car_count": len(cars),
+        "cars": cars,
+        "rankings": {
+            "most_km": _best("period", "km", "km", True),
+            "best_efficiency": _best("period", "wh_per_km", "wh_per_km", False),
+            "lowest_cost_per_km": _best("period", "cost_per_km", "cost_per_km", False),
+        },
+    }
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
 # -- Entry point ---------------------------------------------------------------
 
 if __name__ == "__main__":

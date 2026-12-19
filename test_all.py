@@ -213,6 +213,35 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
         return []
     if "/* v13:insights_vampire */" in s:
         return []
+    if "/* v13:fleet_cars */" in s:
+        return [
+            {"id": 1, "name": "Model 3", "model": "3", "efficiency": 0.153},
+            {"id": 2, "name": "Model Y", "model": "Y", "efficiency": 0.16},
+        ]
+    if "/* v13:fleet_period_drives */" in s:
+        cid = params[0] if params else None
+        if cid == 1:
+            return [{"trips": 10, "km": 500.0, "driving_min": 600.0,
+                     "range_delta_km": 35.0}]
+        return [{"trips": 0, "km": 0.0, "driving_min": 0.0,
+                 "range_delta_km": 0.0}]
+    if "/* v13:fleet_period_charging */" in s:
+        cid = params[0] if params else None
+        if cid == 1:
+            return [{"sessions": 4, "charge_kwh": 200.0, "charge_cost": 120.0}]
+        return [{"sessions": 0, "charge_kwh": 0.0, "charge_cost": 0.0}]
+    if "/* v13:fleet_lifetime */" in s:
+        cid = params[0] if params else None
+        if cid == 1:
+            return [{"km": 15000.0, "charge_sessions": 50,
+                     "charge_kwh": 3000.0, "charge_cost": 1800.0}]
+        return [{"km": 0.0, "charge_sessions": 0,
+                 "charge_kwh": 0.0, "charge_cost": 0.0}]
+    if "/* v13:fleet_latest_pos */" in s:
+        cid = params[0] if params else None
+        if cid == 1:
+            return [{"battery_level": 75, "ideal_battery_range_km": 350.0}]
+        return []
     # ---- monthly_summary (CTE joining drives + charging + vampire) ---------
     # Must be matched BEFORE the generic "lead(ts)" and "from drives" checks
     # because the joined SQL contains both patterns.
@@ -1818,6 +1847,53 @@ def test_v13_features():
               str(_pk_empty)[:200])
     finally:
         tesla._query_one = _saved_qq1
+
+    # ---- Task 17: tesla_fleet_overview ----
+    _fl = _json.loads(asyncio.run(tesla.tesla_fleet_overview(days=30)))
+    check("v1.3 fleet_overview two cars",
+          _fl["car_count"] == 2 and len(_fl["cars"]) == 2
+          and all("period" in c and "lifetime" in c for c in _fl["cars"]),
+          str(_fl)[:200])
+    _fl_c1 = _fl["cars"][0]
+    check("v1.3 fleet_overview car1 stats",
+          _fl_c1["car_id"] == 1 and _fl_c1["period"]["km"] == 500.0
+          and _fl_c1["period"]["est_kwh"] == 5.0
+          and _fl_c1["period"]["wh_per_km"] == 10.0
+          and _fl_c1["period"]["cost_per_km"] == 0.24
+          and _fl_c1["current_battery_pct"] == 75
+          and _fl_c1["lifetime"]["km"] == 15000.0,
+          str(_fl_c1))
+    _fl_c2 = _fl["cars"][1]
+    check("v1.3 fleet_overview empty car zeros/null",
+          _fl_c2["car_id"] == 2 and _fl_c2["period"]["km"] == 0.0
+          and _fl_c2["period"]["wh_per_km"] is None
+          and _fl_c2["period"]["cost_per_km"] is None
+          and _fl_c2["lifetime"]["km"] == 0.0
+          and _fl_c2["current_battery_pct"] is None,
+          str(_fl_c2))
+    check("v1.3 fleet_overview rankings pick car 1",
+          _fl["rankings"]["most_km"]["car_id"] == 1
+          and _fl["rankings"]["best_efficiency"]["car_id"] == 1
+          and _fl["rankings"]["lowest_cost_per_km"]["car_id"] == 1,
+          str(_fl["rankings"]))
+    for _bad_days in (0, 999999):
+        check(f"v1.3 fleet_overview days={_bad_days} -> error",
+              asyncio.run(tesla.tesla_fleet_overview(days=_bad_days)).startswith("❌"))
+    _saved_fq = tesla._query
+    try:
+        def _one_car_q(sql, params=()):
+            if "/* v13:fleet_cars */" in sql:
+                return [{"id": 1, "name": "Solo", "model": "3", "efficiency": 0.153}]
+            return _fake_query(sql, params)
+        tesla._query = _one_car_q
+        _fl_solo = _json.loads(asyncio.run(tesla.tesla_fleet_overview(days=7)))
+        check("v1.3 fleet_overview single car",
+              _fl_solo["car_count"] == 1
+              and _fl_solo["cars"][0]["period"]["trips"] == 10
+              and _fl_solo["cars"][0]["lifetime"]["charge_sessions"] == 50,
+              str(_fl_solo)[:200])
+    finally:
+        tesla._query = _saved_fq
 
 
 def main():
