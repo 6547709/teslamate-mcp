@@ -7370,6 +7370,206 @@ async def _real_range_compute(effective_car_id: int, days: int | None) -> str:
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 
+def _next_local_midnight_utc(local_day: date) -> datetime:
+    nd = local_day + timedelta(days=1)
+    return datetime(nd.year, nd.month, nd.day, tzinfo=USER_TZ).astimezone(timezone.utc)
+
+
+def _sleep_score(asleep_h: float, online_h: float, offline_h: float,
+                 wake_events: int, day_len: float) -> tuple[int | None, str]:
+    total = asleep_h + online_h + offline_h
+    if total <= 0:
+        return None, "未知"
+    ratio = asleep_h / total * 100.0
+    wake_per_day = wake_events / max(day_len, 1e-9)
+    wake_component = max(0.0, 100.0 - wake_per_day * 10.0)
+    score = round(min(100.0, max(0.0, ratio * 0.7 + wake_component * 0.3)))
+    if score >= 85:
+        grade = "优秀"
+    elif score >= SLEEP_GOOD_RATIO:
+        grade = "良好"
+    elif score >= 50:
+        grade = "一般"
+    else:
+        grade = "差"
+    return score, grade
+
+
+def _calc_sleep_quality(state_rows: list[dict], start: datetime, end: datetime) -> dict:
+    """Compute asleep/online/offline durations, wake events and a sleep score."""
+    parsed = []
+    for r in state_rows or []:
+        st = _coerce_dt(r.get("start_date"))
+        if st is None:
+            continue
+        en = _coerce_dt(r.get("end_date")) or end
+        parsed.append((st, en, r.get("state") or "unknown"))
+    parsed.sort(key=lambda x: x[0])
+
+    totals = {"asleep": 0.0, "online": 0.0, "offline": 0.0}
+    per_day: dict[date, dict] = {}
+
+    def _empty_day():
+        return {"asleep": 0.0, "online": 0.0, "offline": 0.0, "wake_events": 0}
+
+    wake_events = 0
+    prev_state = None
+    longest_asleep = 0.0
+    run_asleep = 0.0
+
+    for st, en, state in parsed:
+        if st >= end or en <= start:
+            # still count transitions between rows if both start in window? skip clipped rows
+            prev_state = state
+            continue
+        cst = max(st, start)
+        cen = min(en, end)
+        if cst >= cen:
+            prev_state = state
+            continue
+        dur_h = (cen - cst).total_seconds() / 3600.0
+        if state in totals:
+            totals[state] += dur_h
+        cur = cst
+        while cur < cen:
+            local_date = cur.astimezone(USER_TZ).date()
+            day_map = per_day.setdefault(local_date, _empty_day())
+            seg_end = min(cen, _next_local_midnight_utc(local_date))
+            seg_h = (seg_end - cur).total_seconds() / 3600.0
+            if state in ("asleep", "online", "offline"):
+                day_map[state] += seg_h
+            cur = seg_end
+
+        if state == "asleep":
+            run_asleep = (run_asleep + dur_h) if prev_state == "asleep" else dur_h
+            longest_asleep = max(longest_asleep, run_asleep)
+        else:
+            run_asleep = 0.0
+
+        if prev_state == "asleep" and state == "online":
+            wake_events += 1
+            wake_day = st.astimezone(USER_TZ).date()
+            per_day.setdefault(wake_day, _empty_day())["wake_events"] += 1
+        prev_state = state
+
+    total_hours = sum(totals.values())
+    ratio = round(totals["asleep"] / total_hours * 100.0, 1) if total_hours > 0 else None
+    day_len = max((end - start).total_seconds() / 86400.0, 1e-9)
+    score, grade = _sleep_score(totals["asleep"], totals["online"], totals["offline"],
+                                wake_events, day_len)
+
+    per_day_out = []
+    for d in sorted(per_day):
+        m = per_day[d]
+        d_score, d_grade = _sleep_score(
+            m["asleep"], m["online"], m["offline"], m["wake_events"], 1.0)
+        per_day_out.append({
+            "date": d.isoformat(),
+            "asleep_hours": round(m["asleep"], 1),
+            "online_hours": round(m["online"], 1),
+            "offline_hours": round(m["offline"], 1),
+            "wake_events": m["wake_events"],
+            "score": d_score,
+            "grade": d_grade,
+        })
+
+    tips = []
+    if ratio is None:
+        tips.append("暂无足够的车辆状态数据。")
+    else:
+        if ratio < SLEEP_GOOD_RATIO:
+            tips.append(f"睡眠率 {ratio}% 低于 {SLEEP_GOOD_RATIO}%：车辆频繁保持在线，检查哨兵/第三方轮询。")
+        wake_per_day = wake_events / day_len
+        if wake_per_day > 3:
+            tips.append(f"平均每天唤醒 {wake_per_day:.1f} 次，偏高；减少不必要的远程查询。")
+        if not tips:
+            tips.append("车辆休眠表现良好，继续保持。")
+
+    return {
+        "summary": {
+            "asleep_hours": round(totals["asleep"], 1),
+            "online_hours": round(totals["online"], 1),
+            "offline_hours": round(totals["offline"], 1),
+            "sleep_ratio_pct": ratio,
+            "wake_events": wake_events,
+            "longest_asleep_hours": round(longest_asleep, 1),
+            "score": score,
+            "grade": grade,
+        },
+        "per_day": per_day_out,
+        "tips": tips,
+    }
+
+
+@mcp.tool()
+async def tesla_sleep_quality(
+    days: int = 7,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    car_id: int | None = None,
+) -> str:
+    """Vehicle sleep quality review: asleep ratio, wake events and score.
+
+    Args:
+        days: Days to look back (default: 7)
+        start_date: Filter from date YYYY-MM-DD (overrides days)
+        end_date: Filter until date YYYY-MM-DD (inclusive)
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info(f"[TOOL] tesla_sleep_quality called: days={days}")
+    effective_car_id = _effective_car_id(car_id)
+    try:
+        days = _validate_days(days)
+        date_from_dt = _parse_date(start_date, _cutoff_from_days(days))
+        date_to_dt = (_parse_date(_next_local_day(end_date))
+                      if end_date else _parse_date(end_date, _utcnow()))
+    except ValueError as e:
+        return f"❌ {e}"
+    if date_from_dt >= date_to_dt:
+        return "❌ start_date must be before end_date"
+    start_iso = date_from_dt.isoformat()
+    end_iso = date_to_dt.isoformat()
+    return await _cached_result(
+        _vkey("sleep_quality", effective_car_id, start_iso, end_iso),
+        ttl=300,
+        fn=lambda: _sleep_quality_compute(effective_car_id, date_from_dt, date_to_dt),
+    )
+
+
+async def _sleep_quality_compute(effective_car_id: int, start: datetime, end: datetime) -> str:
+    rows = await _query_async(
+        f"""
+        /* v13:sleep_states */
+        SELECT state, start_date, end_date
+        FROM states
+        WHERE car_id = %s
+          AND (end_date > %s OR end_date IS NULL)
+          AND start_date < %s
+        ORDER BY start_date ASC
+        {_limit_sql(LIMIT_SLEEP_STATES)}
+        """,
+        (effective_car_id, start.isoformat(), end.isoformat()),
+    )
+    if not rows:
+        return json.dumps({
+            "period": {"start": start.isoformat(), "end": end.isoformat()},
+            "summary": {
+                "asleep_hours": 0.0, "online_hours": 0.0, "offline_hours": 0.0,
+                "sleep_ratio_pct": None, "wake_events": 0,
+                "longest_asleep_hours": 0.0, "score": None, "grade": "未知",
+            },
+            "per_day": [], "tips": ["暂无足够的车辆状态数据。"],
+            "note": "No state records found in this window.",
+        }, ensure_ascii=False, indent=2)
+
+    stats = _calc_sleep_quality(rows, start, end)
+    result = {
+        "period": {"start": start.isoformat(), "end": end.isoformat()},
+        **stats,
+    }
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
 # -- Entry point ---------------------------------------------------------------
 
 if __name__ == "__main__":

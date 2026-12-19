@@ -112,6 +112,13 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
             {"distance": 100.0, "start_ideal_range_km": 500.0,
              "end_ideal_range_km": 370.0, "outside_temp_avg": 18.0},
         ]
+    if "/* v13:sleep_states */" in s:
+        return [
+            {"state": "asleep", "start_date": _NOW - timedelta(hours=4),
+             "end_date": _NOW - timedelta(hours=1)},
+            {"state": "online", "start_date": _NOW - timedelta(hours=1),
+             "end_date": _NOW},
+        ]
     # ---- monthly_summary (CTE joining drives + charging + vampire) ---------
     # Must be matched BEFORE the generic "lead(ts)" and "from drives" checks
     # because the joined SQL contains both patterns.
@@ -1276,6 +1283,48 @@ def test_v13_features():
     check("v1.3 real_range tool returns JSON metrics",
           _rr_tool["sample_trips"] == 2 and "by_temperature" in _rr_tool
           and "insufficient_data" in _rr_tool)
+
+    # ---- Task 7: tesla_sleep_quality ----
+    _t0 = datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)
+    _sleep_rows = [
+        {"state": "asleep", "start_date": _t0, "end_date": _t0 + timedelta(hours=4)},
+        {"state": "online", "start_date": _t0 + timedelta(hours=4),
+         "end_date": _t0 + timedelta(hours=5)},
+        {"state": "asleep", "start_date": _t0 + timedelta(hours=5),
+         "end_date": _t0 + timedelta(hours=11)},
+        {"state": "offline", "start_date": _t0 + timedelta(hours=11),
+         "end_date": _t0 + timedelta(hours=13)},
+    ]
+    _sq = tesla._calc_sleep_quality(_sleep_rows, _t0, _t0 + timedelta(hours=13))
+    check("v1.3 sleep_quality wake events and longest asleep",
+          _sq["summary"]["wake_events"] == 1
+          and _sq["summary"]["longest_asleep_hours"] == 6.0,
+          str(_sq.get("summary")))
+    check("v1.3 sleep_quality sleep ratio",
+          abs(_sq["summary"]["sleep_ratio_pct"] - 76.9) <= 0.1,
+          str(_sq.get("summary")))
+    check("v1.3 sleep_quality per_day local date",
+          len(_sq["per_day"]) == 1 and _sq["per_day"][0]["date"] == "2026-01-01",
+          str(_sq.get("per_day")))
+    _sq_open = tesla._calc_sleep_quality(
+        [{"state": "asleep", "start_date": _t0, "end_date": None}],
+        _t0, _t0 + timedelta(hours=2))
+    check("v1.3 sleep_quality clips open interval to window end",
+          _sq_open["summary"]["asleep_hours"] == 2.0
+          and _sq_open["summary"]["sleep_ratio_pct"] == 100.0,
+          str(_sq_open.get("summary")))
+    _sq_empty = tesla._calc_sleep_quality([], _t0, _t0 + timedelta(days=1))
+    check("v1.3 sleep_quality empty rows -> ratio None",
+          _sq_empty["summary"]["sleep_ratio_pct"] is None
+          and _sq_empty["per_day"] == [])
+    check("v1.3 sleep_quality invalid days -> error",
+          asyncio.run(tesla.tesla_sleep_quality(days=-1)).startswith("❌"))
+    check("v1.3 sleep_quality start after end -> error",
+          asyncio.run(tesla.tesla_sleep_quality(
+              start_date="2026-01-05", end_date="2026-01-01")).startswith("❌"))
+    _sq_tool = _json.loads(asyncio.run(tesla.tesla_sleep_quality(days=7)))
+    check("v1.3 sleep_quality tool returns summary and per_day",
+          "summary" in _sq_tool and "per_day" in _sq_tool)
 
 
 def main():
