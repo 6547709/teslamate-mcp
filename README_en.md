@@ -76,7 +76,7 @@ Multi-arch image: **linux/amd64 + linux/arm64**. Full list in [CHANGELOG.md](CHA
 
 ## Features
 
-**38 tools** across seven categories — multi-vehicle support via optional `car_id` parameter
+**57 tools** across eleven categories — multi-vehicle support via optional `car_id` parameter
 
 **Multi-vehicle:** All tools accept an optional `car_id` parameter to query a specific vehicle. Use `tesla_cars()` to list all registered vehicles.
 
@@ -160,6 +160,45 @@ Multi-arch image: **linux/amd64 + linux/arm64**. Full list in [CHANGELOG.md](CHA
 |------|-------------|
 | `tesla_state_history` | Vehicle state transitions (online / asleep / offline) |
 | `tesla_software_updates` | Firmware version history |
+
+### 🔍 Insights & Health (new in v1.3)
+
+| Tool | Description |
+|------|-------------|
+| `tesla_annual_review` | Annual wrap-up: totals, monthly trend, extremes, YoY, share card |
+| `tesla_period_insights` | This week/month vs previous equal-length period with highlights |
+| `tesla_on_this_day` | "On this day" memories for past years (drives and charging) |
+| `tesla_driving_heatmap` | Annual driving calendar heatmap (distance/trips, ASCII grid) |
+| `tesla_sleep_quality` | Vehicle sleep quality score (sleep ratio, wakeups, tips) |
+| `tesla_alerts` | Proactive alerts: low battery, charge stuck, vampire drain, parked days, TPMS |
+| `tesla_parking_status` | Current parked/charging/driving status, parked duration and location |
+| `tesla_fleet_overview` | Multi-car comparison overview (period/lifetime stats and rankings) |
+| `tesla_records_book` | Hall of fame: lifetime or per-year driving and charging records |
+
+### ⚡ Charging Deep Dive (new in v1.3)
+
+| Tool | Description |
+|------|-------------|
+| `tesla_charging_curve` | Charging power curve by SOC with optional DC session comparison |
+| `tesla_charging_habits` | Charging habit score (SOC band distribution, shallow cycling, DC share) |
+| `tesla_charging_stability` | AC charging stability (voltage drop, current derate, sample gaps) |
+| `tesla_charging_cost_report` | Cost report: flat/TOU/per-location tariff estimates vs recorded cost |
+| `tesla_real_range` | Real-world full-charge range estimated by temperature band |
+
+### 🧭 Trips & Footprint (new in v1.3)
+
+| Tool | Description |
+|------|-------------|
+| `tesla_drive_detail` | Deep dive into one drive (speed/power/elevation/battery profile and events) |
+| `tesla_route_compare` | Compare repeated routes (seasonality, latest vs average drift) |
+| `tesla_trip_stitch` | Stitch drives separated by short stops into multi-leg trips |
+| `tesla_city_footprint` | Cities/provinces/countries visited ("lit up" footprint) |
+
+### 🎨 Share Cards (new in v1.3)
+
+| Tool | Description |
+|------|-------------|
+| `generate_share_card` | Shareable drive/annual/monthly/charge/city/records card (Markdown or SVG, optional hide endpoint) |
 
 ---
 
@@ -266,6 +305,19 @@ services:
       # - TESLA_LIMIT_CHARGING_BY_LOCATION=50  # tesla_charging_by_location locations
       # - TESLA_LIMIT_TPMS_HISTORY=60        # tesla_tpms_history records
       # - TESLA_LIMIT_VAMPIRE_DRAIN=50       # tesla_vampire_drain events
+
+      # ── v1.3 Insight Limits & Thresholds (Optional) ────────
+      # - TESLA_LIMIT_DRIVE_DETAIL_POINTS=200      # tesla_drive_detail downsampled points
+      # - TESLA_LIMIT_CURVE_ROWS=2000              # tesla_charging_curve sample rows
+      # - TESLA_LIMIT_SLEEP_STATES=2000            # tesla_sleep_quality state rows
+      # - TESLA_LIMIT_CHARGING_STABILITY_ROWS=5000 # tesla_charging_stability sample rows
+      # - TESLA_LIMIT_ROUTE_DRIVES=1000            # tesla_route_compare drive rows
+      # - TESLA_LIMIT_TRIP_STITCH=1000             # tesla_trip_stitch input drives
+      # - TESLA_ALERT_LOW_BATTERY_PCT=15           # tesla_alerts low battery threshold (%)
+      # - TESLA_ALERT_VAMPIRE_PCT=5                # tesla_alerts single vampire drain threshold (%)
+      # - TESLA_ALERT_CHARGE_STUCK_HOURS=24        # tesla_alerts unfinished charge threshold (hours)
+      # - TESLA_ALERT_PARKED_DAYS=7                # tesla_alerts parked too long threshold (days)
+      # - TESLA_SLEEP_GOOD_RATIO=70                # tesla_sleep_quality good sleep ratio threshold (%)
     depends_on:
       - database
 ```

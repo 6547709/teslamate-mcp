@@ -9,6 +9,88 @@
 
 All notable changes are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-19
+
+### 中文
+
+受 Mytess iOS 客户端启发的新工具版本 —— **0 项数据库改动**，全部为只读查询。工具数量 **38 → 57**（新增 19 个），新增洞察、充电深度、行程足迹与分享卡片四大类能力。
+
+#### ✨ 新增工具（19 个）
+
+**洞察与健康**
+- `tesla_annual_review` — 年度回顾：总行驶/充电/成本、月度趋势、极值、同比与分享卡 Markdown
+- `tesla_period_insights` — 本周/本月 vs 上期等长滑动窗口对比 + 中文亮点洞察
+- `tesla_on_this_day` — 历史「那年今日」行程与充电回忆（2/29 自动跳过非闰年）
+- `tesla_driving_heatmap` — 年度驾驶日历热力图（ASCII 网格，里程/行程次数两种指标）
+- `tesla_sleep_quality` — 睡眠质量评分（睡眠率、唤醒次数、评分与建议）
+- `tesla_alerts` — 主动告警：低电量、充电长时间未结束、驻车异常掉电、长期未移动、TPMS 异常
+- `tesla_parking_status` — 当前停车/充电/行驶状态、停车时长、位置与附近围栏
+- `tesla_fleet_overview` — 多车对比总览：周期/终身统计与排行
+- `tesla_records_book` — 名人堂：终身或年度驾驶/充电纪录
+
+**充电深度**
+- `tesla_charging_curve` — 按 SOC 的充电功率曲线，可选对比近期直流快充
+- `tesla_charging_habits` — 充电习惯评分（SOC 区间分布、浅充浅放、直流占比）
+- `tesla_charging_stability` — 交流充电稳定性（电压跌落、电流降档、采样中断）
+- `tesla_charging_cost_report` — 充电费用报告：统一/峰谷/按地点费率估算 + 与记录成本对比
+- `tesla_real_range` — 按温度区间估算真实满电续航
+
+**行程与足迹**
+- `tesla_drive_detail` — 单次行程深度分析（速度/功率/海拔/电池曲线与事件）
+- `tesla_route_compare` — 相同起终点路线对比（季节差异、最近 vs 平均）
+- `tesla_trip_stitch` — 将短停分隔的连续行程拼成多段完整出行
+- `tesla_city_footprint` — 点亮城市/省份/国家足迹
+
+**分享卡片**
+- `generate_share_card` — 生成行程/年度/月度/充电/城市/名人堂分享卡（Markdown 或 SVG，可隐藏终点）
+
+#### 🔧 其他
+
+- 新增 `TESLA_LIMIT_*` 行上限与 `TESLA_ALERT_*` / `TESLA_SLEEP_GOOD_RATIO` 阈值环境变量（见 README）
+- `tesla_drives` 输出增加 `#drive_id`，`tesla_charges` 输出增加 `#session_id`，便于配合详情工具
+- 修复 `calculate_eco_savings_vs_icev` 未传递 `icev_mpg`/`gas_price`/`electricity_price` 到计算函数与缓存键的问题
+- 文档、测试基线修复与新增 v1.3 回归测试（全量通过）
+
+### English
+
+A Mytess iOS client-inspired feature release — **0 database changes**, all read-only queries. Tool count **38 → 57** (+19 tools) across insights, charging deep dive, trips/footprint and share cards.
+
+#### ✨ New tools (19)
+
+**Insights & Health**
+- `tesla_annual_review` — annual wrap-up: totals, monthly trend, extremes, YoY comparison, share card markdown
+- `tesla_period_insights` — this week/month vs previous equal-length period with highlights
+- `tesla_on_this_day` — "on this day" memories from past years (Feb 29 skips non-leap years)
+- `tesla_driving_heatmap` — annual driving calendar heatmap (ASCII grid; distance or trips)
+- `tesla_sleep_quality` — sleep quality score (sleep ratio, wakeups, grade and tips)
+- `tesla_alerts` — proactive alerts: low battery, unfinished charge, vampire drain, parked too long, TPMS
+- `tesla_parking_status` — current parked/charging/driving status, parked duration, location and nearby geofence
+- `tesla_fleet_overview` — multi-car comparison: period/lifetime stats and rankings
+- `tesla_records_book` — hall of fame: lifetime or per-year driving and charging records
+
+**Charging Deep Dive**
+- `tesla_charging_curve` — charging power curve by SOC with optional DC session comparison
+- `tesla_charging_habits` — charging habit score (SOC band distribution, shallow cycling, DC share)
+- `tesla_charging_stability` — AC charging stability (voltage drop, current derating, sample gaps)
+- `tesla_charging_cost_report` — cost report: flat/TOU/per-location tariff estimates vs recorded cost
+- `tesla_real_range` — real-world full-charge range estimated by temperature band
+
+**Trips & Footprint**
+- `tesla_drive_detail` — deep dive into one drive (speed/power/elevation/battery profile and events)
+- `tesla_route_compare` — compare repeated routes (seasonality, latest vs average drift)
+- `tesla_trip_stitch` — stitch drives separated by short stops into multi-leg trips
+- `tesla_city_footprint` — cities/provinces/countries visited ("lit up" footprint)
+
+**Share Cards**
+- `generate_share_card` — shareable drive/annual/monthly/charge/city/records card (Markdown or SVG, optional hide endpoint)
+
+#### 🔧 Other
+
+- New `TESLA_LIMIT_*` row caps and `TESLA_ALERT_*` / `TESLA_SLEEP_GOOD_RATIO` thresholds (see README)
+- `tesla_drives` output now includes `#drive_id`; `tesla_charges` includes `#session_id` for detail tools
+- Fixed `calculate_eco_savings_vs_icev` not forwarding `icev_mpg`/`gas_price`/`electricity_price` to the compute function and cache key
+- Docs updates, baseline test fixes and new v1.3 regression tests (full suite passing)
+
 ## [1.2.5] - 2026-08-04
 
 ### 中文

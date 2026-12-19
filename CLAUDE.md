@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this project is
 
-A single-file **FastMCP** server (`tesla.py`, ~5475 lines) that exposes **38 read-only analytics tools** over a TeslaMate PostgreSQL database. There is no Tesla Owner API token — every tool reads from the local TeslaMate schema (drives, charging_processes, cars, geofences, addresses, positions, etc.). Multi-car is supported via `car_id`; v1.2.x adds optional AMAP (高德) geocoding and QWeather (和风天气) enrichment, both of which silently no-op when keys are unset.
+A single-file **FastMCP** server (`tesla.py`, ~10680 lines) that exposes **57 read-only analytics tools** over a TeslaMate PostgreSQL database. There is no Tesla Owner API token — every tool reads from the local TeslaMate schema (drives, charging_processes, cars, geofences, addresses, positions, etc.). Multi-car is supported via `car_id`; v1.2.x adds optional AMAP (高德) geocoding and QWeather (和风天气) enrichment, both of which silently no-op when keys are unset. v1.3.0 adds 19 Mytess-inspired tools (annual review, period insights, on-this-day, heatmap, sleep quality, alerts, parking status, fleet overview, records book, charging curve/habits/stability/cost report, real range, drive detail, route compare, trip stitch, city footprint, share cards).
 
 Default transport is **stdio**; set `MCP_TRANSPORT=streamable-http` for the Docker / HTTP deployment on port 8080.
 
@@ -71,6 +71,8 @@ The whole server is one file. Mental model when navigating it:
 - **Optional integrations**: AMAP and QWeather are guarded by `AMAP_GEOCODE_ENABLED` / `QWEATHER_ENABLED` flags computed at import time. Missing key = the path is **skipped**, not an error — preserve this when touching the code.
 - **Caching discipline**: read-only tools should use `_cached_query_one` for slow-changing master data (car/sw version) and `_cached_result` for expensive aggregations. Be careful to keep cache keys stable across versions; bumping TTLs is fine, renaming keys silently invalidates deployments.
 - **Decimal handling**: `psycopg2.extensions.new_type` is registered globally so `DECIMAL` columns come back as `float` — keep that registration or fix every aggregate that does arithmetic.
+- **v1.3 data helpers & share cards**: `tesla_annual_review`, `tesla_drive_detail`, `tesla_charging_curve`, `tesla_city_footprint` and `tesla_records_book` compute into `_..._data(...) -> dict` helpers; the tool wrappers cache + `json.dumps`. `generate_share_card` calls the data helpers directly and renders via `_share_card_content` / `_render_share_markdown` / `_render_share_svg` (SVG escapes all dynamic text with `_escape_xml`). JSON payloads stay canonical metric; only Markdown/SVG share cards honor `USE_METRIC_UNITS`.
+- **v1.3 pure helpers**: `_drive_kwh`, `_sample_points`, `_parse_peak_hours`, `_is_peak_time`, `_period_windows`, `_calc_*`, `_stitch_trips`, `_classify_parking`, `_on_this_day_years` etc. are deterministic and unit-tested in `test_v13_features()` (no DB needed).
 
 ### Where to look for what
 
@@ -83,6 +85,8 @@ The whole server is one file. Mental model when navigating it:
 | AMAP coordinate math | `_amap_geocode`, `gcj02_to_wgs84` |
 | QWeather flow | `_qweather_now`, `_qweather_locationid`, `_qweather_historical`, `_qw_locid_flight_lock` |
 | Unit output | `_format_*` helpers and `USE_METRIC_UNITS` |
+| v1.3 insight/alerts limits & thresholds | `# -- Query limits` (`LIMIT_DRIVE_DETAIL_POINTS`, `ALERT_*`, `SLEEP_GOOD_RATIO`, ...) |
+| Share card rendering / `hide_endpoint` | `_share_card_content`, `_render_share_markdown`, `_render_share_svg` |
 
 ## Versioning
 

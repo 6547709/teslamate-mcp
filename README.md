@@ -10,7 +10,7 @@
 
 ## 功能特性
 
-**38 个工具**，分为七大类 — 多车辆支持，所有工具都支持可选的 `car_id` 参数
+**57 个工具**，分为十一大类 — 多车辆支持，所有工具都支持可选的 `car_id` 参数
 
 **多车辆支持：** 所有工具都支持可选的 `car_id` 参数来查询特定车辆。使用 `tesla_cars()` 列出所有已注册的车辆。
 
@@ -94,6 +94,45 @@
 |------|------|
 | `tesla_state_history` | 车辆状态转换历史（在线/睡眠/离线） |
 | `tesla_software_updates` | 固件版本历史 |
+
+### 🔍 洞察与健康（v1.3 新增）
+
+| 工具 | 说明 |
+|------|------|
+| `tesla_annual_review` | 年度回顾（总量、月度趋势、极值、同比、分享卡 Markdown） |
+| `tesla_period_insights` | 本周/本月与上期等长窗口对比 + 中文亮点洞察 |
+| `tesla_on_this_day` | 历史「那年今日」行程与充电回忆 |
+| `tesla_driving_heatmap` | 年度驾驶日历热力图（里程/行程次数，ASCII 网格） |
+| `tesla_sleep_quality` | 车辆睡眠质量评分（睡眠率、唤醒次数、建议） |
+| `tesla_alerts` | 主动告警：低电量、充电异常、驻车掉电、长期未移动、TPMS |
+| `tesla_parking_status` | 当前停车/充电/行驶状态、停车时长与位置 |
+| `tesla_fleet_overview` | 多车对比总览（周期/终身统计与排行） |
+| `tesla_records_book` | 名人堂：终身或年度驾驶/充电纪录 |
+
+### ⚡ 充电深度（v1.3 新增）
+
+| 工具 | 说明 |
+|------|------|
+| `tesla_charging_curve` | 按 SOC 的充电功率曲线，可选对比近期直流快充 |
+| `tesla_charging_habits` | 充电习惯评分（SOC 区间分布、浅充浅放、直流占比） |
+| `tesla_charging_stability` | 交流充电稳定性（电压跌落、电流降档、采样中断） |
+| `tesla_charging_cost_report` | 充电费用报告：统一/峰谷/按地点费率估算 + 记录成本对比 |
+| `tesla_real_range` | 按温度区间估算真实满电续航 |
+
+### 🧭 行程与足迹（v1.3 新增）
+
+| 工具 | 说明 |
+|------|------|
+| `tesla_drive_detail` | 单次行程深度分析（速度/功率/海拔/电池曲线与事件） |
+| `tesla_route_compare` | 相同起终点路线对比（季节差异、最近 vs 平均） |
+| `tesla_trip_stitch` | 将短停分隔的连续行程拼成多段完整出行 |
+| `tesla_city_footprint` | 点亮城市/省份/国家足迹 |
+
+### 🎨 分享卡片（v1.3 新增）
+
+| 工具 | 说明 |
+|------|------|
+| `generate_share_card` | 生成行程/年度/月度/充电/城市/名人堂分享卡（Markdown 或 SVG，可隐藏终点） |
 
 ---
 
@@ -198,6 +237,19 @@ services:
       # - TESLA_LIMIT_CHARGING_BY_LOCATION=50  # tesla_charging_by_location 充电地点数
       # - TESLA_LIMIT_TPMS_HISTORY=60        # tesla_tpms_history 胎压历史数
       # - TESLA_LIMIT_VAMPIRE_DRAIN=50       # tesla_vampire_drain 掉电事件数
+
+      # ── v1.3 洞察限制与阈值（可选）──────────────────────
+      # - TESLA_LIMIT_DRIVE_DETAIL_POINTS=200      # tesla_drive_detail 降采样点数上限
+      # - TESLA_LIMIT_CURVE_ROWS=2000              # tesla_charging_curve 充电采样行上限
+      # - TESLA_LIMIT_SLEEP_STATES=2000            # tesla_sleep_quality 状态行上限
+      # - TESLA_LIMIT_CHARGING_STABILITY_ROWS=5000 # tesla_charging_stability 采样行上限
+      # - TESLA_LIMIT_ROUTE_DRIVES=1000            # tesla_route_compare 行程行上限
+      # - TESLA_LIMIT_TRIP_STITCH=1000             # tesla_trip_stitch 输入行程上限
+      # - TESLA_ALERT_LOW_BATTERY_PCT=15           # tesla_alerts 低电量阈值(%)
+      # - TESLA_ALERT_VAMPIRE_PCT=5                # tesla_alerts 单次驻车掉电阈值(%)
+      # - TESLA_ALERT_CHARGE_STUCK_HOURS=24        # tesla_alerts 充电未结束阈值(小时)
+      # - TESLA_ALERT_PARKED_DAYS=7                # tesla_alerts 长期未移动阈值(天)
+      # - TESLA_SLEEP_GOOD_RATIO=70                # tesla_sleep_quality 睡眠率良好阈值(%)
     depends_on:
       - database
 ```

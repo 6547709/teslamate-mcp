@@ -140,7 +140,7 @@ def _get_http_client(timeout: float = 10.0) -> httpx.AsyncClient:
 # Source of truth for this release. Bump this constant when tagging a new
 # release. Overridable at runtime via env (Docker build-arg) or git describe
 # for development checkouts.
-__version__ = "1.2.5"
+__version__ = "1.3.0"
 
 
 def _detect_version() -> str:
@@ -596,7 +596,7 @@ mcp = FastMCP(
     name="teslamate-mcp",
     version=VERSION,
     instructions=(
-        "TeslaMate MCP server providing 36 read-only analytics tools over "
+        "TeslaMate MCP server providing 57 read-only analytics tools over "
         "your TeslaMate PostgreSQL data. Call tesla_version() for build info."
     ),
     website_url="https://github.com/6547709/teslamate-mcp",
@@ -1745,9 +1745,8 @@ async def tesla_version() -> str:
         tools = await mcp.list_tools()
         tool_count = len(tools)
     except Exception:
-        # R-M3 fix: was 36, but the project ships 38 tools. The fallback is
-        # only used when mcp.list_tools() raises (e.g. test envs without fastmcp).
-        tool_count = 38  # fallback
+        # Fallback used when mcp.list_tools() raises (e.g. test envs without fastmcp).
+        tool_count = 57  # fallback
 
     # DB health check (1-row query with tight timeout)
     db_status = "not configured"
