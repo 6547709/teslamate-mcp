@@ -624,10 +624,10 @@ def _year_bounds_tz(year: int) -> tuple[datetime, datetime]:
 
 
 def _drive_kwh(row: dict, kwh_per_km: float) -> float | None:
-    """Estimate drive energy from ideal-range delta; None if either endpoint is missing."""
+    """Estimate drive energy from ideal-range delta; None if unavailable."""
     start_r = row.get("start_ideal_range_km")
     end_r = row.get("end_ideal_range_km")
-    if start_r is None or end_r is None:
+    if start_r is None or end_r is None or not kwh_per_km or kwh_per_km <= 0:
         return None
     return (start_r - end_r) * kwh_per_km
 
@@ -6563,6 +6563,8 @@ async def _annual_review_data(effective_car_id: int, year: int) -> dict:
         SELECT date_trunc('month', (d.start_date AT TIME ZONE 'UTC') AT TIME ZONE %s) AS month,
                COUNT(*) AS trips,
                COALESCE(SUM(d.distance), 0) AS km,
+               COALESCE(SUM(d.distance) FILTER (WHERE d.start_ideal_range_km IS NOT NULL
+                                                  AND d.end_ideal_range_km IS NOT NULL), 0) AS valid_km,
                COALESCE(SUM(d.duration_min), 0) AS duration_min,
                COUNT(DISTINCT ((d.start_date AT TIME ZONE 'UTC') AT TIME ZONE %s)::date) AS active_days,
                COALESCE(SUM(CASE WHEN d.start_ideal_range_km IS NOT NULL
@@ -6661,6 +6663,7 @@ async def _annual_review_data(effective_car_id: int, year: int) -> dict:
         return int(str(raw)[5:7])
 
     total_km = 0.0
+    total_valid_km = 0.0
     total_min = 0
     total_trips = 0
     total_active_days = 0
@@ -6669,14 +6672,16 @@ async def _annual_review_data(effective_car_id: int, year: int) -> dict:
     for r in drive_rows:
         m = _month_num(r.get("month"))
         km = float(r.get("km") or 0)
+        valid_km = float(r.get("valid_km") if r.get("valid_km") is not None else km)
         range_delta = float(r.get("range_delta") or 0)
-        kwh = range_delta * kwh_per_km
+        kwh = range_delta * kwh_per_km if kwh_per_km > 0 else 0.0
         monthly[m]["km"] += km
         monthly[m]["trips"] += int(r.get("trips") or 0)
         monthly[m]["drive_kwh"] += kwh
         monthly[m]["duration_min"] += int(r.get("duration_min") or 0)
         monthly[m]["active_days"] += int(r.get("active_days") or 0)
         total_km += km
+        total_valid_km += valid_km
         total_min += int(r.get("duration_min") or 0)
         total_trips += int(r.get("trips") or 0)
         total_active_days += int(r.get("active_days") or 0)
@@ -6715,7 +6720,7 @@ async def _annual_review_data(effective_car_id: int, year: int) -> dict:
             "month": m,
             "km": round(entry["km"], 1),
             "trips": entry["trips"],
-            "drive_kwh": round(entry["drive_kwh"], 1),
+            "drive_kwh": round(entry["drive_kwh"], 1) if kwh_per_km > 0 else None,
             "charge_kwh": round(entry["charge_kwh"], 1),
             "cost": round(entry["cost"], 2),
             "duration_min": entry["duration_min"],
@@ -6730,7 +6735,10 @@ async def _annual_review_data(effective_car_id: int, year: int) -> dict:
         m = int(minutes) % 1440
         return f"{m // 60:02d}:{m % 60:02d}"
 
-    avg_wh = round(total_drive_kwh * 1000.0 / total_km, 1) if total_km > 0 else None
+    avg_wh = (
+        round(total_drive_kwh * 1000.0 / total_valid_km, 1)
+        if kwh_per_km > 0 and total_valid_km > 0 and total_drive_kwh > 0 else None
+    )
     cost_per_km = round(charge_cost / total_km, 3) if total_km > 0 else None
 
     summary = {
@@ -6739,7 +6747,7 @@ async def _annual_review_data(effective_car_id: int, year: int) -> dict:
         "driving_hours": round(total_min / 60.0, 1),
         "active_days": total_active_days,
         "avg_wh_per_km": avg_wh,
-        "drive_kwh": round(total_drive_kwh, 1),
+        "drive_kwh": round(total_drive_kwh, 1) if kwh_per_km > 0 else None,
         "excluded_drives": excluded_drives,
         "charge_sessions": charge_sessions,
         "charge_kwh": round(charge_kwh, 1),
@@ -6772,7 +6780,10 @@ async def _annual_review_data(effective_car_id: int, year: int) -> dict:
     ]
 
     distance_str = _format_distance(total_km)
-    eff_str = _format_efficiency(total_drive_kwh, total_km) if total_km > 0 else "N/A"
+    eff_str = (
+        _format_efficiency(total_drive_kwh, total_valid_km)
+        if kwh_per_km > 0 and total_valid_km > 0 and total_drive_kwh > 0 else "N/A"
+    )
     cost_str = f"¥{charge_cost:.2f}" if USE_METRIC_UNITS else f"${charge_cost:.2f}"
     longest_str = _format_distance(ex["longest_drive_km"]) if ex.get("longest_drive_km") is not None else "N/A"
     cold_str = _format_temp(ex["coldest_drive_c"]) if ex.get("coldest_drive_c") is not None else "N/A"
@@ -6900,6 +6911,13 @@ async def tesla_driving_heatmap(
 async def _driving_heatmap_compute(effective_car_id: int, year: int, metric: str) -> str:
     start, end = _year_bounds_tz(year)
     kwh_per_km = _get_car_config(effective_car_id)["kwh_per_km"]
+    if metric == "energy" and kwh_per_km <= 0:
+        return json.dumps({
+            "year": year, "metric": metric, "unit": "kWh",
+            "total_value": None,
+            "note": "Energy metric unavailable: car energy config "
+                    "(TESLA_CAR_PARAMS / TESLA_BATTERY_KWH + TESLA_BATTERY_RANGE_KM) is not set.",
+        }, ensure_ascii=False, indent=2)
     rows = await _query_async(
         """
         /* v13:heatmap_daily */
@@ -7718,7 +7736,6 @@ async def _alerts_compute(effective_car_id: int) -> str:
         SELECT id, start_date, charge_energy_added, start_battery_level, end_battery_level
         FROM charging_processes
         WHERE car_id = %s AND end_date IS NULL
-          AND start_date > NOW() - INTERVAL '48 hours'
         ORDER BY start_date DESC
         LIMIT 1
         """,
@@ -8286,9 +8303,8 @@ async def _city_footprint_data(effective_car_id: int, limit: int) -> dict:
         WHERE a.city IS NOT NULL AND a.city <> ''
         GROUP BY a.city, a.state, a.country
         ORDER BY visits DESC
-        LIMIT %s
         """,
-        (effective_car_id, effective_car_id, effective_car_id, limit),
+        (effective_car_id, effective_car_id, effective_car_id),
     )
     city_set, state_set, country_set = set(), set(), set()
     cities = []
@@ -8318,8 +8334,8 @@ async def _city_footprint_data(effective_car_id: int, limit: int) -> dict:
             "states": len(state_set),
             "countries": len(country_set),
         },
-        "cities": cities,
-        "capped": len(rows) >= limit,
+        "cities": cities[:limit],
+        "capped": len(cities) > limit,
     }
     if not cities:
         result["note"] = (
@@ -9019,6 +9035,8 @@ def _aggregate_insight_window(
     end: datetime,
 ) -> dict:
     km = 0.0
+    valid_km = 0.0
+    energy_rows = 0
     trips = 0
     driving_min = 0.0
     drive_kwh = 0.0
@@ -9027,11 +9045,14 @@ def _aggregate_insight_window(
         if dt is None or not (start <= dt < end):
             continue
         trips += 1
-        km += float(r.get("distance") or 0)
+        dist = float(r.get("distance") or 0)
+        km += dist
         driving_min += float(r.get("duration_min") or 0)
         energy = _drive_kwh(r, kwh_per_km)
         if energy is not None:
             drive_kwh += energy
+            valid_km += dist
+            energy_rows += 1
 
     sessions = 0
     charge_kwh = 0.0
@@ -9055,12 +9076,16 @@ def _aggregate_insight_window(
         vampire_events += 1
         drain_total += float(r.get("drain") or 0)
 
-    avg_wh = round(drive_kwh / km * 1000.0, 1) if km > 0 else None
+    drive_kwh_out = round(drive_kwh, 2) if energy_rows > 0 else None
+    avg_wh = (
+        round(drive_kwh / valid_km * 1000.0, 1)
+        if drive_kwh_out is not None and valid_km > 0 else None
+    )
     return {
         "km": round(km, 1),
         "trips": trips,
         "driving_min": round(driving_min, 1),
-        "drive_kwh": round(drive_kwh, 2),
+        "drive_kwh": drive_kwh_out,
         "avg_wh_per_km": avg_wh,
         "charge_sessions": sessions,
         "charge_kwh": round(charge_kwh, 2),
@@ -9296,10 +9321,8 @@ def _classify_parking(
 
     if is_charging:
         status = "charging"
-    elif speed > 0 and not stale:
-        status = "driving"
-    elif stale:
-        status = "stale"
+    elif speed > 0:
+        status = "stale" if stale else "driving"
     else:
         status = "parked"
 
@@ -9459,6 +9482,8 @@ async def _fleet_car_stats(car: dict, cutoff: datetime, end: datetime) -> dict:
         /* v13:fleet_period_drives */
         SELECT COUNT(*) AS trips,
                COALESCE(SUM(distance), 0) AS km,
+               COALESCE(SUM(distance) FILTER (WHERE start_ideal_range_km IS NOT NULL
+                                               AND end_ideal_range_km IS NOT NULL), 0) AS valid_km,
                COALESCE(SUM(duration_min), 0) AS driving_min,
                COALESCE(SUM(start_ideal_range_km - end_ideal_range_km)
                         FILTER (WHERE start_ideal_range_km IS NOT NULL
@@ -9512,10 +9537,17 @@ async def _fleet_car_stats(car: dict, cutoff: datetime, end: datetime) -> dict:
     pos_row = pos_rows[0] if pos_rows else None
 
     km = float(pd_row.get("km") or 0)
+    valid_km = float(pd_row.get("valid_km") or 0)
     trips = int(pd_row.get("trips") or 0)
     driving_min = float(pd_row.get("driving_min") or 0)
-    est_kwh = float(pd_row.get("range_delta_km") or 0) * kwh_per_km
-    wh_per_km = round(est_kwh / km * 1000.0, 1) if km > 0 else None
+    if kwh_per_km > 0:
+        est_kwh = round(float(pd_row.get("range_delta_km") or 0) * kwh_per_km, 2)
+    else:
+        est_kwh = None
+    wh_per_km = (
+        round(est_kwh / valid_km * 1000.0, 1)
+        if est_kwh is not None and est_kwh > 0 and valid_km > 0 else None
+    )
     charge_cost = float(pc_row.get("charge_cost") or 0)
     cost_per_km = round(charge_cost / km, 2) if km > 0 else None
 
@@ -9539,7 +9571,7 @@ async def _fleet_car_stats(car: dict, cutoff: datetime, end: datetime) -> dict:
             "km": round(km, 1),
             "trips": trips,
             "driving_min": round(driving_min, 1),
-            "est_kwh": round(est_kwh, 2),
+            "est_kwh": est_kwh,
             "wh_per_km": wh_per_km,
             "charge_sessions": int(pc_row.get("sessions") or 0),
             "charge_kwh": round(float(pc_row.get("charge_kwh") or 0), 2),
@@ -10086,6 +10118,7 @@ def _stitch_trips(
         first_st = group[0][0]
         last_en = group[-1][1]
         total_distance = 0.0
+        valid_distance = 0.0
         total_duration = 0.0
         total_kwh = 0.0
         excluded = 0
@@ -10093,7 +10126,8 @@ def _stitch_trips(
         waypoints = []
         stops = []
         for idx, (st, en, r) in enumerate(group):
-            total_distance += float(r.get("distance") or 0)
+            dist = float(r.get("distance") or 0)
+            total_distance += dist
             dur = r.get("duration_min")
             if dur is not None:
                 total_duration += float(dur)
@@ -10104,6 +10138,7 @@ def _stitch_trips(
                 excluded += 1
             else:
                 total_kwh += energy
+                valid_distance += dist
             temp = r.get("outside_temp_avg")
             if temp is not None:
                 temps.append(float(temp))
@@ -10124,8 +10159,8 @@ def _stitch_trips(
         valid_energy_rows = len(group) - excluded
         estimated_kwh = round(total_kwh, 2) if valid_energy_rows > 0 else None
         avg_wh = (
-            round(estimated_kwh / total_distance * 1000.0, 1)
-            if estimated_kwh is not None and total_distance > 0 else None
+            round(estimated_kwh / valid_distance * 1000.0, 1)
+            if estimated_kwh is not None and valid_distance > 0 else None
         )
         total_distance_km = round(total_distance, 1)
         if total_distance_km < min_distance_km:
@@ -10329,37 +10364,53 @@ async def _monthly_card_data(effective_car_id: int, year: int, month: int) -> di
 
     kwh_estimated = False
     if total_kwh == 0 and total_km > 0:
-        total_kwh = est_kwh
+        total_kwh = est_kwh if kwh_per_km > 0 else 0.0
         kwh_estimated = True
     cost_estimated = False
     if total_cost == 0 and total_kwh > 0:
         total_cost = round(total_kwh * ELECTRICITY_RATE_RMB, 2)
         cost_estimated = True
 
-    wh_per_km = round(total_kwh * 1000 / total_km, 1) if total_km > 0 else 0.0
+    label = f"{year}-{month:02d}"
+    if trip_count == 0 and charge_count == 0:
+        return {
+            "year": year,
+            "month": month,
+            "label": label,
+            "note": f"No driving or charging data recorded in {label}.",
+        }
+
+    wh_per_km = (
+        round(total_kwh * 1000 / total_km, 1)
+        if total_km > 0 and total_kwh > 0 else None
+    )
     vampire_penalty = 0
     if vampire_rows:
         total_drain = sum(float(r.get("drain") or 0) for r in vampire_rows)
         if total_drain > 15:
             vampire_penalty = 2
-    eff_penalty = max(0, int((wh_per_km - 150) / 10))
-    speed_penalty = 2 if max_speed > 130 else 0
-    score = max(0, min(100, 100 - eff_penalty - speed_penalty - vampire_penalty))
-    if score >= 95:
-        comment = "温柔如水的黄金右脚，堪称完美司机"
-    elif score >= 85:
-        comment = "省电小能手，继续保持哦"
-    elif score >= 70:
-        comment = "日常通勤表现良好，偶尔小飙一下"
-    elif score >= 50:
-        comment = "驾驶习惯偏激烈，建议佛系一点"
+    if wh_per_km is None:
+        score = None
+        comment = "数据不足，无法评分"
     else:
-        comment = "随时准备起飞的火箭领航员，已脱离地球引力"
+        eff_penalty = max(0, int((wh_per_km - 150) / 10))
+        speed_penalty = 2 if max_speed > 130 else 0
+        score = max(0, min(100, 100 - eff_penalty - speed_penalty - vampire_penalty))
+        if score >= 95:
+            comment = "温柔如水的黄金右脚，堪称完美司机"
+        elif score >= 85:
+            comment = "省电小能手，继续保持哦"
+        elif score >= 70:
+            comment = "日常通勤表现良好，偶尔小飙一下"
+        elif score >= 50:
+            comment = "驾驶习惯偏激烈，建议佛系一点"
+        else:
+            comment = "随时准备起飞的火箭领航员，已脱离地球引力"
 
     return {
         "year": year,
         "month": month,
-        "label": f"{year}-{month:02d}",
+        "label": label,
         "km": round(total_km, 1),
         "trips": trip_count,
         "kwh": round(total_kwh, 1),
@@ -10461,11 +10512,16 @@ def _share_card_content(
 
     if card_type == "monthly":
         label = data.get("label") or f"{data.get('year')}-{int(data.get('month') or 1):02d}"
+        eff_text = (
+            _format_efficiency(float(data.get("kwh") or 0), float(data.get("km") or 0))
+            if data.get("wh_per_km") is not None else "N/A"
+        )
+        score_text = f"{data.get('score')}/100" if data.get("score") is not None else "数据不足"
         lines = [
             f"里程：{_card_distance(data.get('km'))} · {data.get('trips', 0)} 次行程",
             f"充电：{data.get('kwh', 0)} kWh · {_card_cost(data.get('cost'))}",
-            f"平均能耗：{_format_efficiency(float(data.get('kwh') or 0), float(data.get('km') or 0))}",
-            f"综合评分：{data.get('score')}/100",
+            f"平均能耗：{eff_text}",
+            f"综合评分：{score_text}",
         ]
         if data.get("comment"):
             lines.append(f"点评：{data['comment']}")
@@ -10628,6 +10684,8 @@ async def generate_share_card(
                 return "❌ year must be between 2000 and 2100"
             m_i = now_local.month
         data = await _monthly_card_data(effective_car_id, y_i, m_i)
+        if "score" not in data:
+            return f"❌ {data.get('note') or 'No monthly data.'}"
     elif card_type == "city":
         data = await _city_footprint_data(effective_car_id, 10)
         if not data.get("cities"):

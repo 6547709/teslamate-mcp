@@ -429,7 +429,7 @@
 - 查询窗口内 `drives`（按 `start_date ASC`，上限 `LIMIT_TRIP_STITCH`）：id、start/end_date、distance、duration_min、start/end address display_name、start/end ideal range、outside_temp_avg。缺 `end_date` 的 drive（进行中）忽略或截断（设计：过滤 end_date IS NOT NULL；进行中行程不拼）。
 - 纯函数 `_stitch_trips(drives, max_stop_min, min_distance_km)`：
   - 遍历按 start 排序的 drives；若当前 trip 存在且 `gap_min = (next.start - prev.end)` 满足 `0 <= gap_min <= max_stop_min`，则并入同一 trip（记录该停留点：地点=prev.end_location、到达=prev.end_date、离开=next.start_date、stay_min=gap_min）；否则开启新 trip。
-  - 每个 trip：start_time、end_time、drive_count、stop_count = drive_count-1、total_distance_km、total_duration_min、total_elapsed_min、estimated_kwh（有效行求和）、avg_wh_per_km（total_kwh / total_km，缺则 null）、excluded_drives、avg_outside_temp_c（有值平均）、waypoints: 各 drive 的 from/to 地点、stops: 停留点列表、`date`（本地）。
+  - 每个 trip：start_time、end_time、drive_count、stop_count = drive_count-1、total_distance_km、total_duration_min、total_elapsed_min、estimated_kwh（有效行求和）、avg_wh_per_km（total_kwh / 有效续航行程里程，缺则 null；实施裁定：与 Review Focus 一致，缺续航行程的里程不计入分母，total_distance_km 仍含全部行程）、excluded_drives、avg_outside_temp_c（有值平均）、waypoints: 各 drive 的 from/to 地点、stops: 停留点列表、`date`（本地）。
   - 过滤：`total_distance_km >= min_distance_km`；按 start_time 倒序，返回前 `limit` 条；`total_trips_found` 为过滤后总数（截断前）。
 - 输出 JSON：`period_days, max_stop_min, total_trips_found, returned, trips: [...]`, `capped`（若输入 drives 触顶）。
 - 无数据 → 友好提示。

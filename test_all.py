@@ -63,10 +63,12 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
     # ---- v1.3 fixtures keyed by SQL marker comment -------------------------
     if "/* v13:annual_drives */" in s:
         return [
-            {"month": "2025-01-01", "trips": 10, "km": 500.0, "duration_min": 600,
-             "active_days": 8, "range_delta": 300.0, "excluded_drives": 0},
-            {"month": "2025-02-01", "trips": 5, "km": 200.0, "duration_min": 240,
-             "active_days": 4, "range_delta": 120.0, "excluded_drives": 1},
+            {"month": "2025-01-01", "trips": 10, "km": 500.0, "valid_km": 500.0,
+             "duration_min": 600, "active_days": 8, "range_delta": 300.0,
+             "excluded_drives": 0},
+            {"month": "2025-02-01", "trips": 5, "km": 200.0, "valid_km": 150.0,
+             "duration_min": 240, "active_days": 4, "range_delta": 120.0,
+             "excluded_drives": 1},
         ]
     if "/* v13:annual_charging */" in s:
         return [
@@ -133,7 +135,7 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
     if "/* v13:drive_battery_heater */" in s:
         return []
     if "/* v13:city_footprint */" in s:
-        return [
+        _cf_rows = [
             {"city": "Shanghai", "state": "Shanghai", "country": "China",
              "visits": 10, "first_visit": _NOW - timedelta(days=100),
              "last_visit": _NOW},
@@ -144,6 +146,9 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
              "visits": 3, "first_visit": _NOW - timedelta(days=50),
              "last_visit": _NOW - timedelta(days=10)},
         ]
+        if "limit %s" in s and len(params) >= 4:
+            return _cf_rows[:int(params[3])]
+        return _cf_rows
     if "/* v13:habits_hourly_soc */" in s:
         return [{"hr": _NOW - timedelta(hours=i), "level": 50.0} for i in range(24)]
     if "/* v13:habits_sessions */" in s:
@@ -221,9 +226,9 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
     if "/* v13:fleet_period_drives */" in s:
         cid = params[0] if params else None
         if cid == 1:
-            return [{"trips": 10, "km": 500.0, "driving_min": 600.0,
-                     "range_delta_km": 35.0}]
-        return [{"trips": 0, "km": 0.0, "driving_min": 0.0,
+            return [{"trips": 10, "km": 500.0, "valid_km": 400.0,
+                     "driving_min": 600.0, "range_delta_km": 35.0}]
+        return [{"trips": 0, "km": 0.0, "valid_km": 0.0, "driving_min": 0.0,
                  "range_delta_km": 0.0}]
     if "/* v13:fleet_period_charging */" in s:
         cid = params[0] if params else None
@@ -287,10 +292,17 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
             ]
         return []
     if "/* v13:monthly_card_drives */" in s:
-        return [{"trip_count": 20, "total_km": 600.0, "total_min": 720.0,
-                 "max_speed_kmh": 120.0, "est_kwh": 100.0}]
+        cid = params[1] if len(params) > 1 else None
+        if cid == 1:
+            return [{"trip_count": 20, "total_km": 600.0, "total_min": 720.0,
+                     "max_speed_kmh": 120.0, "est_kwh": 100.0}]
+        return [{"trip_count": 0, "total_km": 0.0, "total_min": 0.0,
+                 "max_speed_kmh": 0.0, "est_kwh": 0.0}]
     if "/* v13:monthly_card_charging */" in s:
-        return [{"charge_count": 3, "total_kwh": 120.0, "total_cost": 72.0}]
+        cid = params[0] if params else None
+        if cid == 1:
+            return [{"charge_count": 3, "total_kwh": 120.0, "total_cost": 72.0}]
+        return [{"charge_count": 0, "total_kwh": 0.0, "total_cost": 0.0}]
     if "/* v13:monthly_card_vampire */" in s:
         return []
     # ---- monthly_summary (CTE joining drives + charging + vampire) ---------
@@ -420,7 +432,10 @@ def _fake_query_one(sql: str, params: tuple = ()):
                 "tpms_pressure_fr": 2.8, "tpms_pressure_rl": 2.8,
                 "tpms_pressure_rr": 2.8}
     if "/* v13:alerts_active_charge */" in s:
-        return None
+        if "interval '48 hours'" in s:
+            return None
+        return {"id": 42, "start_date": _NOW - timedelta(hours=50),
+                "start_battery_level": 20}
     if "/* v13:alerts_last_drive */" in s:
         return {"end_date": _NOW - timedelta(hours=2)}
     if "/* v13:records_drive_extremes */" in s:
@@ -1392,7 +1407,8 @@ def test_v13_features():
           _ar["year"] == 2025
           and _ar["summary"]["total_km"] == 700.0
           and _ar["summary"]["trips"] == 15
-          and _ar["summary"]["excluded_drives"] == 1,
+          and _ar["summary"]["excluded_drives"] == 1
+          and _ar["summary"]["avg_wh_per_km"] == 92.3,
           str(_ar.get("summary")))
     check("v1.3 annual_review monthly has 12 entries",
           len(_ar["monthly"]) == 12 and _ar["monthly"][0]["km"] == 500.0,
@@ -1882,9 +1898,16 @@ def test_v13_features():
     _pe = tesla._classify_parking(
         {**_ppos, "date": (_pnow - timedelta(hours=1)).isoformat()},
         _pld, None, "asleep", _pnow)
-    check("v1.3 parking classify stale position",
-          _pe["status"] == "stale" and _pe["position_age_sec"] == 3600,
-          str((_pe.get("status"), _pe.get("position_age_sec"))))
+    check("v1.3 parking classify stale zero-speed stays parked",
+          _pe["status"] == "parked" and _pe["stale"] is True
+          and _pe["position_age_sec"] == 3600,
+          str((_pe.get("status"), _pe.get("stale"), _pe.get("position_age_sec"))))
+    _pe_drive = tesla._classify_parking(
+        {**_ppos, "speed": 50, "date": (_pnow - timedelta(hours=1)).isoformat()},
+        _pld, None, "online", _pnow)
+    check("v1.3 parking classify stale moving -> stale",
+          _pe_drive["status"] == "stale" and _pe_drive["stale"] is True,
+          str(_pe_drive.get("status")))
     _pkt = _json.loads(asyncio.run(tesla.tesla_parking_status()))
     check("v1.3 parking_status tool parked snapshot",
           _pkt["status"] == "parked" and _pkt["battery_pct"] == 65
@@ -1909,7 +1932,7 @@ def test_v13_features():
     check("v1.3 fleet_overview car1 stats",
           _fl_c1["car_id"] == 1 and _fl_c1["period"]["km"] == 500.0
           and _fl_c1["period"]["est_kwh"] == 5.0
-          and _fl_c1["period"]["wh_per_km"] == 10.0
+          and _fl_c1["period"]["wh_per_km"] == 12.5
           and _fl_c1["period"]["cost_per_km"] == 0.24
           and _fl_c1["current_battery_pct"] == 75
           and _fl_c1["lifetime"]["km"] == 15000.0,
@@ -2112,7 +2135,7 @@ def test_v13_features():
     _ts_ex = _ts_excl[0]
     check("v1.3 trip_stitch missing range -> excluded_drives",
           _ts_ex["drive_count"] == 2 and _ts_ex["excluded_drives"] == 1
-          and _ts_ex["estimated_kwh"] == 1.5 and _ts_ex["avg_wh_per_km"] == 60.0,
+          and _ts_ex["estimated_kwh"] == 1.5 and _ts_ex["avg_wh_per_km"] == 100.0,
           str(_ts_ex))
     _ts_filt = tesla._stitch_trips(_ts_drives, 120, 22.0, 0.1)
     check("v1.3 trip_stitch min_distance_km filter",
@@ -2224,6 +2247,86 @@ def test_v13_features():
         card_type="charge", format="markdown", charge_id=1, car_id=1))
     check("v1.3 share_card charge markdown",
           "充电" in _dc_charge and "kWh" in _dc_charge, _dc_charge[:200])
+
+    # ---- Final review regression fixes ----
+    _rv_mix = tesla._aggregate_insight_window(
+        [{"start_date": "2026-01-01T00:00:00+00:00", "distance": 10.0,
+          "duration_min": 10, "start_ideal_range_km": 100.0,
+          "end_ideal_range_km": 90.0},
+         {"start_date": "2026-01-02T00:00:00+00:00", "distance": 10.0,
+          "duration_min": 10, "start_ideal_range_km": None,
+          "end_ideal_range_km": 90.0}],
+        [], [], 0.2, datetime(2026, 1, 1, tzinfo=timezone.utc),
+        datetime(2026, 1, 10, tzinfo=timezone.utc))
+    check("v1.3 review period_insights valid_km denominator",
+          _rv_mix["km"] == 20.0 and _rv_mix["avg_wh_per_km"] == 200.0,
+          str({k: _rv_mix.get(k) for k in ("km", "avg_wh_per_km")}))
+    check("v1.3 review _drive_kwh zero kwh_per_km -> None",
+          tesla._drive_kwh(
+              {"start_ideal_range_km": 400, "end_ideal_range_km": 390}, 0.0) is None)
+    _rc_zero = tesla._calc_route_compare(_rc_rows, 0.0, 3, 10)
+    _rz0 = _rc_zero["routes"][0]
+    check("v1.3 review route_compare zero config -> None energy",
+          _rz0["avg_wh_per_km"] is None
+          and _rz0["by_season"]["winter"]["avg_wh_per_km"] is None
+          and _rz0["spread_pct"] is None
+          and _rz0["excluded_energy_trips"] == 5,
+          str({k: _rz0.get(k) for k in ("avg_wh_per_km", "excluded_energy_trips")}))
+    _ts_zero = tesla._stitch_trips([_ts_drives[0]], 120, 0.0, 0.0)[0]
+    check("v1.3 review trip_stitch zero config -> None energy",
+          _ts_zero["estimated_kwh"] is None and _ts_zero["avg_wh_per_km"] is None
+          and _ts_zero["excluded_drives"] == 1, str(_ts_zero))
+    _zero_cfg = {"kwh": 0.0, "range_km": 1.0, "kwh_per_km": 0.0}
+    _saved_cfg = tesla._get_car_config
+    try:
+        tesla._get_car_config = lambda cid=None: _zero_cfg
+        _ar_zero = asyncio.run(tesla._annual_review_data(1, 2025))
+        check("v1.3 review annual zero config avg_wh None",
+              _ar_zero["summary"]["avg_wh_per_km"] is None,
+              str(_ar_zero.get("summary", {}).get("avg_wh_per_km")))
+        _fl_zero = asyncio.run(tesla._fleet_car_stats(
+            {"id": 1, "name": "X"}, datetime(2025, 1, 1, tzinfo=timezone.utc),
+            datetime(2025, 2, 1, tzinfo=timezone.utc)))
+        check("v1.3 review fleet zero config wh_per_km None",
+              _fl_zero["period"]["wh_per_km"] is None
+              and _fl_zero["period"]["est_kwh"] is None,
+              str(_fl_zero["period"]))
+        _hm_zero = _json.loads(
+            asyncio.run(tesla._driving_heatmap_compute(1, 2025, "energy")))
+        check("v1.3 review heatmap energy zero config -> None total",
+              _hm_zero.get("total_value") is None and "note" in _hm_zero,
+              str(_hm_zero)[:150])
+    finally:
+        tesla._get_car_config = _saved_cfg
+    _pi_zero = tesla._aggregate_insight_window(
+        [{"start_date": "2026-01-01T00:00:00+00:00", "distance": 10.0,
+          "duration_min": 10, "start_ideal_range_km": 100.0,
+          "end_ideal_range_km": 90.0}],
+        [], [], 0.0, datetime(2026, 1, 1, tzinfo=timezone.utc),
+        datetime(2026, 1, 10, tzinfo=timezone.utc))
+    check("v1.3 review period_insights zero config -> None energy",
+          _pi_zero["drive_kwh"] is None and _pi_zero["avg_wh_per_km"] is None,
+          str({k: _pi_zero.get(k) for k in ("drive_kwh", "avg_wh_per_km")}))
+    _al_stuck = _json.loads(asyncio.run(tesla.tesla_alerts(car_id=556)))
+    check("v1.3 review alerts detects stuck charge >48h",
+          any(a["code"] == "charge_stuck" for a in _al_stuck["alerts"]),
+          str(_al_stuck.get("alerts")))
+    _cf_lim = _json.loads(
+        asyncio.run(tesla.tesla_city_footprint(limit=2, car_id=1)))
+    check("v1.3 review city_footprint totals independent of limit",
+          _cf_lim["totals"]["cities"] == 3 and _cf_lim["totals"]["states"] == 2
+          and _cf_lim["totals"]["countries"] == 1
+          and len(_cf_lim["cities"]) == 2 and _cf_lim["capped"] is True,
+          str(_cf_lim)[:200])
+    _mcd_empty = asyncio.run(tesla._monthly_card_data(999, 2026, 1))
+    check("v1.3 review monthly card empty month -> note, no score",
+          "note" in _mcd_empty and "score" not in _mcd_empty
+          and _mcd_empty.get("wh_per_km") is None,
+          str(_mcd_empty))
+    _mc_empty_card = asyncio.run(tesla.generate_share_card(
+        card_type="monthly", format="markdown", month="2026-01", car_id=999))
+    check("v1.3 review share card empty month -> error",
+          _mc_empty_card.startswith("❌"), _mc_empty_card[:120])
 
 
 def main():
