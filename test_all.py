@@ -180,6 +180,7 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
                      "max_single_km": 180.0, "max_speed_kmh": 118.0}]
         # plain drive rows
         return [{
+            "drive_id": 10,
             "start_date": _NOW - timedelta(hours=3), "end_date": _NOW - timedelta(hours=2),
             "distance": 35.0, "duration_min": 40, "power_max": 90.0, "power_min": -40.0,
             "speed_max": 110.0, "start_ideal_range_km": 400.0, "end_ideal_range_km": 390.0,
@@ -267,6 +268,24 @@ def _fake_query_one(sql: str, params: tuple = ()):
         return {"max_charge_kwh": 80.0, "max_cost": 120.0, "min_cost": 5.0}
     if "/* v13:records_daily_charges */" in s:
         return {"local_date": "2025-06-02", "charges": 3}
+    if "/* v13:drive_meta */" in s:
+        return {"id": 10, "start_date": _NOW - timedelta(hours=2),
+                "end_date": _NOW - timedelta(hours=1), "distance": 35.0,
+                "duration_min": 40, "speed_max": 110.0, "power_max": 90.0,
+                "power_min": -40.0, "start_ideal_range_km": 400.0,
+                "end_ideal_range_km": 390.0, "outside_temp_avg": 18.0,
+                "start_location": "Home", "end_location": "Office"}
+    if "/* v13:drive_positions */" in s:
+        return [
+            {"date": "2026-01-01T10:00:00+00:00", "speed": 100, "power": 50,
+             "elevation": 100, "battery_level": 80, "inside_temp": 20, "outside_temp": 10},
+            {"date": "2026-01-01T10:00:30+00:00", "speed": 80, "power": 30,
+             "elevation": 120, "battery_level": 79, "inside_temp": 20, "outside_temp": 10},
+            {"date": "2026-01-01T10:01:00+00:00", "speed": 70, "power": -30,
+             "elevation": 160, "battery_level": 78, "inside_temp": 20, "outside_temp": 10},
+        ]
+    if "/* v13:drive_battery_heater */" in s:
+        return []
     # health check
     if "select 1 as ok" in s:
         return {"ok": 1, "ts": _NOW, "db": "teslamate"}
@@ -1391,7 +1410,61 @@ def test_v13_features():
     finally:
         tesla._query, tesla._query_one = _saved_qq, _saved_qq1
 
-    # ---- Task 9: tesla_records_book + single-charge data helper ----
+    # ---- Task 10: tesla_drive_detail + tesla_drives id display ----
+    _d0 = datetime(2026, 1, 1, 10, 0, tzinfo=timezone.utc)
+    _drive_row = {"id": 10, "distance": 10.0, "start_ideal_range_km": 400.0,
+                  "end_ideal_range_km": 380.0}
+    _drows = [
+        {"date": _d0, "speed": 100, "power": 50, "elevation": 100, "battery_level": 80},
+        {"date": _d0 + timedelta(seconds=5), "speed": 70, "power": -30,
+         "elevation": 120, "battery_level": 79},
+        {"date": _d0 + timedelta(seconds=10), "speed": 70, "power": -30,
+         "elevation": 140, "battery_level": 78},
+        {"date": _d0 + timedelta(seconds=20), "speed": 70, "power": -30,
+         "elevation": 160, "battery_level": 77},
+        {"date": _d0 + timedelta(seconds=40), "speed": 70, "power": -30,
+         "elevation": 160, "battery_level": 76},
+        {"date": _d0 + timedelta(seconds=60), "speed": 70, "power": -30,
+         "elevation": 160, "battery_level": 75},
+    ]
+    _dd = tesla._analyze_drive_positions(_drows, _drive_row, 0.15, 200)
+    check("v1.3 drive_detail elevation gain and regen",
+          _dd["elevation_gain_m"] == 60.0 and _dd["max_regen_kw"] == 30.0,
+          str({k: _dd.get(k) for k in ("elevation_gain_m", "max_regen_kw")}))
+    check("v1.3 drive_detail detects hard braking and downsamples points",
+          len(_dd["hard_brake_events"]) >= 1
+          and len(_dd["points"]) == 6
+          and _dd["energy_estimated_kwh"] == 3.0,
+          str({k: _dd.get(k) for k in ("hard_brake_events", "energy_estimated_kwh")}))
+    _drows_slow = [
+        {"date": _d0, "speed": 100, "power": 50, "elevation": 100, "battery_level": 80},
+        {"date": _d0 + timedelta(seconds=15), "speed": 70, "power": -10,
+         "elevation": 100, "battery_level": 79},
+    ]
+    _dd_slow = tesla._analyze_drive_positions(_drows_slow, _drive_row, 0.15, 200)
+    check("v1.3 drive_detail ignores samples >10s apart for brake events",
+          len(_dd_slow["hard_brake_events"]) == 0)
+    _dd_nor = tesla._analyze_drive_positions(
+        _drows, {"id": 10, "distance": 10.0}, 0.15, 200)
+    check("v1.3 drive_detail NULL range -> energy None, wh None",
+          _dd_nor["energy_estimated_kwh"] is None and _dd_nor["wh_per_km"] is None)
+    _dd_max = tesla._analyze_drive_positions(_drows, _drive_row, 0.15, 3)
+    check("v1.3 drive_detail max_points caps output points",
+          len(_dd_max["points"]) == 3)
+    _dd_tool = _json.loads(asyncio.run(tesla.tesla_drive_detail(drive_id=10)))
+    check("v1.3 drive_detail tool returns points and drive meta",
+          len(_dd_tool["points"]) >= 1 and "drive" in _dd_tool)
+    _saved_qq, _saved_qq1 = tesla._query, tesla._query_one
+    try:
+        tesla._query = lambda sql, params=(): []
+        tesla._query_one = lambda sql, params=(): None
+        _dd_missing = asyncio.run(tesla.tesla_drive_detail(drive_id=999, car_id=77))
+        check("v1.3 drive_detail missing drive -> error",
+              _dd_missing.startswith("❌"), _dd_missing[:60])
+    finally:
+        tesla._query, tesla._query_one = _saved_qq, _saved_qq1
+    _drv_out = asyncio.run(tesla.tesla_drives(days=30))
+    check("v1.3 tesla_drives displays drive id", "#10" in _drv_out, _drv_out[:120])
     _lst = _json.loads(asyncio.run(tesla.get_longest_trip_on_single_charge()))
     check("v1.3 get_longest_trip_on_single_charge output preserved",
           _lst["record_distance_km"] == 350.0 and "efficiency_comment" in _lst)

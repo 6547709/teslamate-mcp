@@ -2155,7 +2155,7 @@ async def tesla_drives(days: int = 30, start_date: str | None = None, end_date: 
 
     rows = await _query_async(
         f"""
-        SELECT d.start_date, d.end_date,
+        SELECT d.id AS drive_id, d.start_date, d.end_date,
                d.distance, d.duration_min,
                d.start_ideal_range_km, d.end_ideal_range_km,
                d.outside_temp_avg,
@@ -2217,7 +2217,7 @@ async def tesla_drives(days: int = 30, start_date: str | None = None, end_date: 
             excluded_energy += 1
             kwh = 0.0
             eff_str = ""
-            lines.append(f"- {date_str}: {_format_distance(dist_km)}, {dur} min, {start} -> {end}{eff_str}")
+            lines.append(f"- #{r.get('drive_id', '?')} {date_str}: {_format_distance(dist_km)}, {dur} min, {start} -> {end}{eff_str}")
             continue
         # 允许为负：下坡/制动能量回收会让 range_end > range_start
         kwh = (range_start - range_end) * kwh_per_km
@@ -2231,7 +2231,7 @@ async def tesla_drives(days: int = 30, start_date: str | None = None, end_date: 
         else:
             eff_str = ""
 
-        lines.append(f"- {date_str}: {_format_distance(dist_km)}, {dur} min, {start} -> {end}{eff_str}")
+        lines.append(f"- #{r.get('drive_id', '?')} {date_str}: {_format_distance(dist_km)}, {dur} min, {start} -> {end}{eff_str}")
 
     avg_eff = ""
     if total_km > 0 and total_kwh > 0:
@@ -7993,6 +7993,227 @@ async def _records_book_compute(effective_car_id: int, year: int | None) -> str:
     }
     if all(r["value"] is None for r in records):
         result["note"] = "No records found — no driving or charging data."
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
+def _analyze_drive_positions(rows: list[dict], drive: dict, kwh_per_km: float,
+                             max_points: int) -> dict:
+    """Summarize a drive's position telemetry: profiles, elevation, events."""
+    parsed = []
+    for r in rows or []:
+        dt = _coerce_dt(r.get("date"))
+        if dt is not None:
+            parsed.append((dt, r))
+    parsed.sort(key=lambda x: x[0])
+
+    energy = _drive_kwh(drive, kwh_per_km)
+    dist = float(drive.get("distance") or 0)
+    wh_per_km = round(energy * 1000.0 / dist, 1) if energy is not None and dist > 0 else None
+
+    if not parsed:
+        return {
+            "points": [],
+            "elevation_gain_m": 0.0,
+            "elevation_loss_m": 0.0,
+            "hard_brake_events": [],
+            "hard_accel_events": [],
+            "max_regen_kw": 0.0,
+            "regen_sample_count": 0,
+            "energy_estimated_kwh": round(energy, 2) if energy is not None else None,
+            "wh_per_km": wh_per_km,
+            "battery_drop_pct": None,
+            "battery_heater_min": None,
+            "sampling_note": "no position samples",
+        }
+
+    start_dt = _coerce_dt(drive.get("start_date")) or parsed[0][0]
+
+    def _num(v):
+        return float(v) if v is not None else None
+
+    gain = loss = 0.0
+    prev_e = None
+    for _, r in parsed:
+        e = _num(r.get("elevation"))
+        if e is None:
+            continue
+        if prev_e is not None:
+            delta = e - prev_e
+            if delta > 0:
+                gain += delta
+            else:
+                loss += -delta
+        prev_e = e
+
+    speeds = [s for s in (_num(r.get("speed")) for _, r in parsed) if s is not None]
+    powers = [p for p in (_num(r.get("power")) for _, r in parsed) if p is not None]
+    max_regen = abs(min(powers)) if powers and min(powers) < 0 else 0.0
+    regen_count = sum(1 for p in powers if p < -10)
+
+    brakes: list[float] = []
+    accels: list[float] = []
+    for i in range(1, len(parsed)):
+        prev_dt, prev_r = parsed[i - 1]
+        cur_dt, cur_r = parsed[i]
+        dt_s = (cur_dt - prev_dt).total_seconds()
+        if 0 < dt_s <= 10:
+            ps = _num(prev_r.get("speed"))
+            cs = _num(cur_r.get("speed"))
+            if ps is not None and cs is not None:
+                t_min = round((cur_dt - start_dt).total_seconds() / 60.0, 2)
+                if ps - cs >= 15:
+                    brakes.append(t_min)
+                if cs - ps >= 15:
+                    accels.append(t_min)
+
+    bat_vals = [_num(r.get("battery_level")) for _, r in parsed
+                if r.get("battery_level") is not None]
+    battery_drop = round(bat_vals[0] - bat_vals[-1], 1) if len(bat_vals) >= 2 else None
+
+    heater_min = None
+    if any("battery_heater" in r and r.get("battery_heater") is not None for _, r in parsed):
+        heater_sec = 0.0
+        for i in range(len(parsed) - 1):
+            dt_i, r_i = parsed[i]
+            next_dt, _ = parsed[i + 1]
+            if r_i.get("battery_heater") is True:
+                heater_sec += min((next_dt - dt_i).total_seconds(), 600.0)
+        heater_min = round(heater_sec / 60.0, 1)
+
+    sample_rows = [r for _, r in parsed]
+    sampled = _sample_points(sample_rows, "date", max_points)
+    points = []
+    for r in sampled:
+        dt = _coerce_dt(r.get("date"))
+        points.append({
+            "t_min": round((dt - start_dt).total_seconds() / 60.0, 2) if dt else None,
+            "speed_kmh": _num(r.get("speed")),
+            "power_kw": _num(r.get("power")),
+            "elevation_m": _num(r.get("elevation")),
+            "battery_pct": _num(r.get("battery_level")),
+            "outside_temp_c": _num(r.get("outside_temp")),
+        })
+
+    return {
+        "points": points,
+        "elevation_gain_m": round(gain, 1),
+        "elevation_loss_m": round(loss, 1),
+        "hard_brake_events": brakes[:10],
+        "hard_accel_events": accels[:10],
+        "max_regen_kw": round(max_regen, 1),
+        "regen_sample_count": regen_count,
+        "energy_estimated_kwh": round(energy, 2) if energy is not None else None,
+        "wh_per_km": wh_per_km,
+        "battery_drop_pct": battery_drop,
+        "battery_heater_min": heater_min,
+        "sampling_note": f"sampled {len(sampled)} of {len(parsed)} positions",
+        "speed_max_sample_kmh": round(max(speeds), 1) if speeds else None,
+    }
+
+
+@mcp.tool()
+async def tesla_drive_detail(drive_id: int | None = None, car_id: int | None = None) -> str:
+    """Deep-dive into one drive: speed/power/elevation/battery profile and events.
+
+    JSON numeric fields are canonical metric (km/h, kW, m, %). Points are
+    evenly downsampled to TESLA_LIMIT_DRIVE_DETAIL_POINTS (default 200).
+    Args:
+        drive_id: Drive ID from tesla_drives (default: latest completed drive)
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info(f"[TOOL] tesla_drive_detail called: drive_id={drive_id}")
+    effective_car_id = _effective_car_id(car_id)
+    ttl = 300 if drive_id is None else 3600
+    return await _cached_result(
+        _vkey("drive_detail", effective_car_id, drive_id),
+        ttl=ttl,
+        fn=lambda: _drive_detail_compute(effective_car_id, drive_id),
+    )
+
+
+async def _drive_detail_compute(effective_car_id: int, drive_id: int | None) -> str:
+    meta = await _query_one_async(
+        """
+        /* v13:drive_meta */
+        SELECT d.id, d.start_date, d.end_date, d.distance, d.duration_min,
+               d.speed_max, d.power_max, d.power_min,
+               d.start_ideal_range_km, d.end_ideal_range_km, d.outside_temp_avg,
+               sa.display_name AS start_location,
+               ea.display_name AS end_location
+        FROM drives d
+        LEFT JOIN addresses sa ON sa.id = d.start_address_id
+        LEFT JOIN addresses ea ON ea.id = d.end_address_id
+        WHERE d.car_id = %s AND d.end_date IS NOT NULL
+          AND (%s IS NULL OR d.id = %s)
+        ORDER BY d.start_date DESC
+        LIMIT 1
+        """,
+        (effective_car_id, drive_id, drive_id),
+    )
+    if not meta:
+        return f"❌ Drive {drive_id} not found for this car."
+
+    start_dt = _coerce_dt(meta.get("start_date"))
+    end_dt = _coerce_dt(meta.get("end_date"))
+    start_iso = start_dt.isoformat() if start_dt else None
+    end_iso = end_dt.isoformat() if end_dt else None
+    rows = await _query_async(
+        """
+        /* v13:drive_positions */
+        SELECT date, speed, power, elevation, battery_level, inside_temp, outside_temp
+        FROM positions
+        WHERE car_id = %s AND date >= %s AND date <= %s
+        ORDER BY date ASC
+        """,
+        (effective_car_id, start_iso, end_iso),
+    )
+    heater_rows: list[dict] = []
+    try:
+        heater_rows = await _query_async(
+            """
+            /* v13:drive_battery_heater */
+            SELECT date, battery_heater
+            FROM positions
+            WHERE car_id = %s AND date >= %s AND date <= %s
+              AND battery_heater IS NOT NULL
+            ORDER BY date ASC
+            """,
+            (effective_car_id, start_iso, end_iso),
+        )
+    except psycopg2.Error as exc:
+        if getattr(exc, "pgcode", None) not in ("42703", "42P01"):
+            raise
+    if heater_rows:
+        hmap = {}
+        for hr in heater_rows:
+            hdt = _coerce_dt(hr.get("date"))
+            if hdt is not None:
+                hmap[hdt] = hr.get("battery_heater")
+        for r in rows:
+            hdt = _coerce_dt(r.get("date"))
+            if hdt in hmap:
+                r["battery_heater"] = hmap[hdt]
+
+    stats = _analyze_drive_positions(
+        rows, meta, _get_car_config(effective_car_id)["kwh_per_km"],
+        LIMIT_DRIVE_DETAIL_POINTS,
+    )
+    drive_info = {
+        "drive_id": meta.get("id"),
+        "start": _format_dt(start_dt) if start_dt else None,
+        "end": _format_dt(end_dt) if end_dt else None,
+        "distance_km": round(float(meta.get("distance") or 0), 1),
+        "duration_min": meta.get("duration_min"),
+        "start_location": meta.get("start_location") or "?",
+        "end_location": meta.get("end_location") or "?",
+        "speed_max_kmh": meta.get("speed_max"),
+        "power_max_kw": meta.get("power_max"),
+        "power_min_kw": meta.get("power_min"),
+        "outside_temp_avg_c": meta.get("outside_temp_avg"),
+    }
+    result = {"drive": drive_info, **stats}
+    if stats.get("battery_heater_min") is None:
+        result["battery_heater_note"] = "battery_heater telemetry unavailable or no heater activity"
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 
