@@ -554,13 +554,17 @@ def test_unit():
     # REGRESSION-v1.2.3: both monthly tools' SQL fingerprints must contain
     # the correct `p.battery_level IS NOT NULL` filter on the start_position JOIN.
     src = inspect.getsource(tesla)
+    # Both monthly tools share _VAMPIRE_EVENTS_CTE / _VAMPIRE_EVENTS_CTE_WITH_COORDS,
+    # which carry the start_position JOIN with the correct filter (no extra indent).
+    src = inspect.getsource(tesla)
+    p_bat_pattern = "JOIN positions p ON p.id = d.start_position_id\nWHERE d.car_id = %s AND p.battery_level IS NOT NULL"
     # monthly_report
     check("REGRESSION monthly_report uses p.battery_level filter",
-          "JOIN positions p ON p.id = d.start_position_id\n            WHERE d.car_id = %s AND p.battery_level IS NOT NULL" in src)
+          p_bat_pattern in src)
     # monthly_summary
     check("REGRESSION monthly_summary uses p.battery_level filter",
-          src.count("JOIN positions p ON p.id = d.start_position_id\n            WHERE d.car_id = %s AND p.battery_level IS NOT NULL") >= 2,
-          "expected >=2 occurrences (monthly_report + monthly_summary)")
+          src.count(p_bat_pattern) >= 2,
+          "expected >=2 occurrences (shared vampire CTEs)")
 
     # REGRESSION-v1.2.3: cp.outside_temp_avg never appears — it's not on
     # charging_processes. The vintage tool originally referenced it; if it
@@ -652,7 +656,7 @@ def test_unit():
     check("REGRESSION _put_conn_safe helper exists",
           hasattr(tesla, "_put_conn_safe"),
           "_put_conn_safe helper missing")
-    q_src = inspect.getsource(tesla._query)
+    q_src = inspect.getsource(_REAL_QUERY)
     check("REGRESSION _query detects broken connections",
           "_put_conn_safe" in q_src and "InterfaceError" in q_src
           and "OperationalError" in q_src,
@@ -662,7 +666,8 @@ def test_unit():
     check("REGRESSION LIMIT_NARRATIVE env var defined",
           hasattr(tesla, "LIMIT_NARRATIVE") and isinstance(tesla.LIMIT_NARRATIVE, int),
           "LIMIT_NARRATIVE not defined")
-    nar_src = inspect.getsource(tesla.generate_travel_narrative_context)
+    nar_src = (inspect.getsource(tesla.generate_travel_narrative_context)
+               + inspect.getsource(tesla._narrative_compute))
     check("REGRESSION narrative tool bounds time window",
           "MAX_LOOKBACK_DAYS" in nar_src and "time window too large" in nar_src,
           "narrative tool still accepts arbitrarily long windows")
@@ -733,7 +738,7 @@ def test_unit():
 
     # REGRESSION-v1.2.4 (B13): midnight-ghost query no longer pulls columns
     # the consumer never reads.
-    ach_src = inspect.getsource(tesla.check_driving_achievements)
+    ach_src = inspect.getsource(tesla._achievements_compute)
     midnight_block = ach_src.split("Achievement 2", 1)[-1].split("Achievement 3", 1)[0]
     check("REGRESSION midnight-ghost query has no dead columns",
           "outside_temp_avg" not in midnight_block.split("SELECT", 1)[1].split("FROM", 1)[0]
@@ -893,6 +898,9 @@ def test_review_fixes():
             t.join()
 
         check("P0-1 concurrent writes raised nothing", not errors, "; ".join(errors))
+
+        # Writes are debounced (GEOCODE_DEBOUNCE_SEC); flush explicitly before reading.
+        tesla._geocode_cache_flush()
 
         # File must exist and be valid JSON (never truncated/partial).
         raw = tesla._GEOCODE_CACHE_FILE.read_text(encoding="utf-8")

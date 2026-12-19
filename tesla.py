@@ -5099,13 +5099,15 @@ async def calculate_eco_savings_vs_icev(
         return f"❌ {e}"
     # OPT-3: cache 5min — eco savings aggregates change slowly.
     return await _cached_result(
-        _vkey("eco_savings", effective_car_id, days),
+        _vkey("eco_savings", effective_car_id, days, icev_mpg, gas_price, electricity_price),
         ttl=300,
-        fn=lambda: _eco_savings_compute(effective_car_id, days),
+        fn=lambda: _eco_savings_compute(
+            effective_car_id, days, icev_mpg, gas_price, electricity_price
+        ),
     )
 
 
-async def _eco_savings_compute(effective_car_id, days):
+async def _eco_savings_compute(effective_car_id, days, icev_mpg, gas_price, electricity_price):
     cutoff = _cutoff_from_days(days).isoformat()
 
     # Total driving distance from drives table
