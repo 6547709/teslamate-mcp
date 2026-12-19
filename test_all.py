@@ -255,6 +255,16 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
             return [{"start_date": params[1], "charge_energy_added": 30.0,
                      "cost": 18.0, "location": "Supercharger"}]
         return []
+    if "/* v13:cost_report_sessions */" in s:
+        cid = params[0] if params else None
+        if cid == 1:
+            return [
+                {"id": 1, "start_date": "2026-01-05T00:00:00+00:00",
+                 "charge_energy_added": 10.0, "cost": 5.0, "location": "Home"},
+                {"id": 2, "start_date": "2026-01-05T15:00:00+00:00",
+                 "charge_energy_added": 20.0, "cost": 0.0, "location": "Home"},
+            ]
+        return []
     # ---- monthly_summary (CTE joining drives + charging + vampire) ---------
     # Must be matched BEFORE the generic "lead(ts)" and "from drives" checks
     # because the joined SQL contains both patterns.
@@ -1937,6 +1947,104 @@ def test_v13_features():
     for _yb in (0, 51):
         check(f"v1.3 on_this_day years_back={_yb} -> error",
               asyncio.run(tesla.tesla_on_this_day(years_back=_yb)).startswith("❌"))
+
+    # ---- Task 19: tesla_charging_cost_report ----
+    check("v1.3 location_rates None -> {}",
+          tesla._parse_location_rates(None) == {})
+    check("v1.3 location_rates flat",
+          tesla._parse_location_rates('{"Home": 0.3}') == {"Home": 0.3})
+    check("v1.3 location_rates peak/off_peak",
+          tesla._parse_location_rates('{"Home": {"peak": 1.2, "off_peak": 0.4}}')
+          == {"Home": {"peak": 1.2, "off_peak": 0.4}})
+    for _bad_lr in ('not json', '{"Home": -1}', '{"Home": {"flat": 1}}', '[]'):
+        try:
+            tesla._parse_location_rates(_bad_lr)
+            check(f"v1.3 location_rates invalid {_bad_lr} -> ValueError", False)
+        except ValueError:
+            check(f"v1.3 location_rates invalid {_bad_lr} -> ValueError", True)
+
+    _cr_rows = [
+        {"id": 1, "start_date": "2026-01-05T00:00:00+00:00",
+         "charge_energy_added": 10.0, "cost": 5.0, "location": "Home"},
+        {"id": 2, "start_date": "2026-01-05T15:00:00+00:00",
+         "charge_energy_added": 20.0, "cost": 0.0, "location": "Home"},
+        {"id": 3, "start_date": "2026-02-10T00:00:00+00:00",
+         "charge_energy_added": 5.0, "cost": 3.0, "location": "Supercharger"},
+    ]
+    _cr = tesla._calc_charging_costs(_cr_rows, {
+        "electricity_price": 0.5, "peak_price": 1.0, "off_peak_price": 0.3,
+        "peak_hours": "08:00-22:00",
+        "location_rates": {"Home": {"peak": 1.2, "off_peak": 0.4}},
+    })
+    check("v1.3 charging_cost_report summary",
+          _cr["summary"]["sessions"] == 3
+          and _cr["summary"]["total_kwh"] == 35.0
+          and _cr["summary"]["total_estimated_cost"] == 25.0
+          and _cr["summary"]["total_recorded_cost"] == 8.0
+          and _cr["summary"]["sessions_with_recorded_cost"] == 2,
+          str(_cr["summary"]))
+    _cr_home = next(x for x in _cr["by_location"] if x["location"] == "Home")
+    check("v1.3 charging_cost_report by_location override",
+          _cr_home["sessions"] == 2 and _cr_home["kwh"] == 30.0
+          and _cr_home["estimated_cost_sum"] == 20.0
+          and _cr_home["recorded_cost_sum"] == 5.0
+          and _cr_home["recorded_minus_estimated"] == -15.0,
+          str(_cr_home))
+    check("v1.3 charging_cost_report by_month",
+          len(_cr["by_month"]) == 2
+          and _cr["by_month"][0]["month"] == "2026-01"
+          and _cr["by_month"][0]["estimated_cost"] == 20.0
+          and _cr["by_month"][1]["month"] == "2026-02"
+          and _cr["by_month"][1]["estimated_cost"] == 5.0,
+          str(_cr["by_month"]))
+    check("v1.3 charging_cost_report notes non-empty", bool(_cr["notes"]))
+    _cr_flat = tesla._calc_charging_costs(_cr_rows[:1], {
+        "electricity_price": 0.5, "peak_price": None, "off_peak_price": None,
+        "peak_hours": "08:00-22:00", "location_rates": {},
+    })
+    check("v1.3 charging_cost_report flat rate",
+          _cr_flat["summary"]["total_estimated_cost"] == 5.0,
+          str(_cr_flat["summary"]))
+    _cr_locflat = tesla._calc_charging_costs(_cr_rows[:1], {
+        "electricity_price": 0.5, "peak_price": 1.0, "off_peak_price": 0.3,
+        "peak_hours": "08:00-22:00", "location_rates": {"Home": 0.3},
+    })
+    check("v1.3 charging_cost_report location flat beats global TOU",
+          _cr_locflat["summary"]["total_estimated_cost"] == 3.0,
+          str(_cr_locflat["summary"]))
+    _cr_wrap = tesla._calc_charging_costs(_cr_rows[1:2], {
+        "electricity_price": 0.5, "peak_price": 1.0, "off_peak_price": 0.3,
+        "peak_hours": "22:00-08:00", "location_rates": {},
+    })
+    check("v1.3 charging_cost_report wrap-around peak hours",
+          _cr_wrap["summary"]["total_estimated_cost"] == 20.0,
+          str(_cr_wrap["summary"]))
+    _cr_wrap2 = tesla._calc_charging_costs(_cr_rows[:1], {
+        "electricity_price": 0.5, "peak_price": 1.0, "off_peak_price": 0.3,
+        "peak_hours": "22:00-08:00", "location_rates": {},
+    })
+    check("v1.3 charging_cost_report wrap boundary 08:00 off-peak",
+          _cr_wrap2["summary"]["total_estimated_cost"] == 3.0,
+          str(_cr_wrap2["summary"]))
+    for _cr_bad in ({"peak_hours": "25:00-01:00"},
+                    {"electricity_price": 0},
+                    {"electricity_price": -1}):
+        _cr_kw = {"days": 90, "car_id": 999, **_cr_bad}
+        if "peak_hours" in _cr_bad and "electricity_price" not in _cr_bad:
+            _cr_kw["electricity_price"] = 0.5
+        check(f"v1.3 charging_cost_report invalid {_cr_bad} -> error",
+              asyncio.run(tesla.tesla_charging_cost_report(**_cr_kw)).startswith("❌"))
+    _cr_tool = _json.loads(asyncio.run(tesla.tesla_charging_cost_report(days=90, car_id=1)))
+    check("v1.3 charging_cost_report tool JSON",
+          _cr_tool["summary"]["sessions"] == 2
+          and len(_cr_tool["by_location"]) == 1
+          and "notes" in _cr_tool and "|" in _cr_tool["markdown_table"],
+          str(_cr_tool)[:200])
+    _cr_empty = _json.loads(
+        asyncio.run(tesla.tesla_charging_cost_report(days=90, car_id=999)))
+    check("v1.3 charging_cost_report no sessions -> friendly",
+          _cr_empty["summary"]["sessions"] == 0 and bool(_cr_empty.get("message")),
+          str(_cr_empty)[:150])
 
 
 def main():

@@ -9725,6 +9725,304 @@ async def _on_this_day_compute(
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 
+# -- v1.3 Charging Cost Report -------------------------------------------------
+
+
+def _parse_location_rates(raw: str | None) -> dict:
+    """Parse location_rates_json into {location: float | {peak?: float, off_peak?: float}}."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, str):
+        raise ValueError("location_rates_json must be a JSON string")
+    if not raw.strip():
+        return {}
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Invalid location_rates_json: {e}")
+    if not isinstance(data, dict):
+        raise ValueError("location_rates_json must be a JSON object mapping location to a rate")
+
+    def _positive(value, label: str) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{label} must be a number")
+        f = float(value)
+        if not math.isfinite(f) or f <= 0:
+            raise ValueError(f"{label} must be > 0")
+        return f
+
+    out: dict = {}
+    for loc, val in data.items():
+        if not isinstance(loc, str) or not loc.strip():
+            raise ValueError("location_rates_json location keys must be non-empty strings")
+        if isinstance(val, dict):
+            unknown = set(val.keys()) - {"peak", "off_peak"}
+            if unknown:
+                raise ValueError(
+                    f"Unsupported rate fields for '{loc}': {sorted(unknown)}")
+            if not val:
+                raise ValueError(f"Rate object for '{loc}' must contain peak and/or off_peak")
+            obj = {}
+            for k in ("peak", "off_peak"):
+                if k in val:
+                    obj[k] = _positive(val[k], f"{loc}.{k}")
+            out[loc] = obj
+        elif isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError(f"Rate for '{loc}' must be a number or an object")
+        else:
+            out[loc] = _positive(val, f"rate for '{loc}'")
+    return out
+
+
+def _calc_charging_costs(rows: list[dict], params: dict) -> dict:
+    """Estimate charging costs with flat / time-of-use / per-location tariffs."""
+    electricity_price = params.get("electricity_price")
+    flat_rate = (
+        float(electricity_price) if electricity_price is not None else ELECTRICITY_RATE_RMB
+    )
+    peak_price = params.get("peak_price")
+    off_peak_price = params.get("off_peak_price")
+    peak_spec = params.get("peak_hours", "08:00-22:00")
+    ranges = _parse_peak_hours(peak_spec) if isinstance(peak_spec, str) else peak_spec
+    location_rates = params.get("location_rates") or {}
+    loc_lower: dict = {}
+    for k, v in location_rates.items():
+        loc_lower.setdefault(str(k).lower(), v)
+
+    def _resolve_rate(location: str, local_dt: datetime | None) -> float:
+        loc_val = location_rates.get(location)
+        if loc_val is None and location:
+            loc_val = loc_lower.get(location.lower())
+        is_peak = _is_peak_time(local_dt, ranges) if local_dt is not None else False
+        if loc_val is not None:
+            if isinstance(loc_val, dict):
+                if is_peak and loc_val.get("peak") is not None:
+                    return float(loc_val["peak"])
+                if local_dt is not None and not is_peak and loc_val.get("off_peak") is not None:
+                    return float(loc_val["off_peak"])
+            else:
+                return float(loc_val)
+        if is_peak and peak_price is not None:
+            return float(peak_price)
+        if local_dt is not None and not is_peak and off_peak_price is not None:
+            return float(off_peak_price)
+        return flat_rate
+
+    by_loc: dict = {}
+    by_month: dict = {}
+    sessions = 0
+    with_recorded = 0
+    tot_kwh = tot_est = tot_rec = 0.0
+
+    for r in rows or []:
+        sessions += 1
+        dt = _coerce_dt(r.get("start_date"))
+        local_dt = dt.astimezone(USER_TZ) if dt is not None else None
+        kwh = float(r.get("charge_energy_added") or 0)
+        loc = r.get("location") or "Unknown"
+        rate = _resolve_rate(loc, local_dt)
+        est = kwh * rate
+        cost_raw = r.get("cost")
+        rec = float(cost_raw) if cost_raw is not None else 0.0
+        if cost_raw is not None and rec > 0:
+            with_recorded += 1
+
+        tot_kwh += kwh
+        tot_est += est
+        tot_rec += rec
+
+        ld = by_loc.setdefault(loc, {
+            "sessions": 0, "kwh": 0.0, "recorded_cost_sum": 0.0,
+            "estimated_cost_sum": 0.0,
+        })
+        ld["sessions"] += 1
+        ld["kwh"] += kwh
+        ld["recorded_cost_sum"] += rec
+        ld["estimated_cost_sum"] += est
+
+        month = local_dt.strftime("%Y-%m") if local_dt is not None else "unknown"
+        md = by_month.setdefault(month, {
+            "sessions": 0, "kwh": 0.0, "estimated_cost": 0.0, "recorded_cost": 0.0,
+        })
+        md["sessions"] += 1
+        md["kwh"] += kwh
+        md["estimated_cost"] += est
+        md["recorded_cost"] += rec
+
+    by_location = []
+    for loc, d in sorted(by_loc.items(), key=lambda kv: (-kv[1]["kwh"], kv[0])):
+        by_location.append({
+            "location": loc,
+            "sessions": d["sessions"],
+            "kwh": round(d["kwh"], 2),
+            "estimated_cost_sum": round(d["estimated_cost_sum"], 2),
+            "recorded_cost_sum": round(d["recorded_cost_sum"], 2),
+            "recorded_minus_estimated": round(
+                d["recorded_cost_sum"] - d["estimated_cost_sum"], 2),
+        })
+    by_month_list = []
+    for month in sorted(by_month.keys()):
+        d = by_month[month]
+        by_month_list.append({
+            "month": month,
+            "sessions": d["sessions"],
+            "kwh": round(d["kwh"], 2),
+            "estimated_cost": round(d["estimated_cost"], 2),
+            "recorded_cost": round(d["recorded_cost"], 2),
+        })
+
+    notes = ["分时电价按充电开始时刻近似判定（未按功率曲线细分）。"]
+    if peak_price is None and off_peak_price is None:
+        notes.append("未提供峰谷电价，全部按统一电价估算。")
+    missing_rec = sessions - with_recorded
+    if missing_rec > 0:
+        notes.append(
+            f"{missing_rec} 个会话没有记录成本（cost 为空或 0），已提供估算值。")
+
+    return {
+        "summary": {
+            "sessions": sessions,
+            "total_kwh": round(tot_kwh, 2),
+            "total_estimated_cost": round(tot_est, 2),
+            "total_recorded_cost": round(tot_rec, 2),
+            "sessions_with_recorded_cost": with_recorded,
+        },
+        "by_location": by_location,
+        "by_month": by_month_list,
+        "notes": notes,
+        "rates_used": {
+            "electricity_price": flat_rate,
+            "peak_price": peak_price,
+            "off_peak_price": off_peak_price,
+            "peak_hours": peak_spec if isinstance(peak_spec, str) else "custom",
+            "location_rates": location_rates,
+        },
+    }
+
+
+def _cost_report_markdown_table(calc: dict) -> str:
+    lines = [
+        "| Location | Sessions | kWh | Estimated (RMB) | Recorded (RMB) |",
+        "|---|---:|---:|---:|---:|",
+    ]
+    for x in calc.get("by_location", []):
+        lines.append(
+            f"| {x['location']} | {x['sessions']} | {x['kwh']:.1f} | "
+            f"{x['estimated_cost_sum']:.2f} | {x['recorded_cost_sum']:.2f} |"
+        )
+    return "\n".join(lines)
+
+
+@mcp.tool()
+async def tesla_charging_cost_report(
+    days: int = 90,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    electricity_price: float | None = None,
+    peak_price: float | None = None,
+    off_peak_price: float | None = None,
+    peak_hours: str = "08:00-22:00",
+    location_rates_json: str | None = None,
+    car_id: int | None = None,
+) -> str:
+    """Estimate charging costs with flat, time-of-use and per-location tariffs.
+
+    Args:
+        days: Look-back window in days (default: 90)
+        start_date: Filter charging from this date (YYYY-MM-DD), overrides days
+        end_date: Filter charging until this date (YYYY-MM-DD), defaults to today
+        electricity_price: Flat price per kWh in RMB (default: TESLA_ELECTRICITY_RATE_RMB)
+        peak_price: Peak-hours price per kWh in RMB
+        off_peak_price: Off-peak price per kWh in RMB
+        peak_hours: Peak ranges like "08:00-22:00" or "22:00-08:00"
+        location_rates_json: JSON object mapping location to flat rate or {"peak":..,"off_peak":..}
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info("[TOOL] tesla_charging_cost_report called")
+    effective_car_id = _effective_car_id(car_id)
+    try:
+        days = _validate_days(days)
+        date_from_dt = _parse_date(start_date, _cutoff_from_days(days))
+        date_to_dt = (
+            _parse_date(_next_local_day(end_date)) if end_date
+            else _parse_date(end_date, _utcnow())
+        )
+    except ValueError as e:
+        return f"❌ {e}"
+    for _name, _val in (
+        ("electricity_price", electricity_price),
+        ("peak_price", peak_price),
+        ("off_peak_price", off_peak_price),
+    ):
+        if _val is not None:
+            if isinstance(_val, bool) or not isinstance(_val, (int, float)) \
+                    or not math.isfinite(float(_val)) or float(_val) <= 0:
+                return f"❌ {_name} must be a positive number"
+    try:
+        _parse_peak_hours(peak_hours)
+    except ValueError as e:
+        return f"❌ {e}"
+    try:
+        location_rates = _parse_location_rates(location_rates_json)
+    except ValueError as e:
+        return f"❌ {e}"
+
+    start_iso = date_from_dt.isoformat()
+    end_iso = date_to_dt.isoformat()
+    return await _cached_result(
+        _vkey("charging_cost_report", effective_car_id, start_iso, end_iso,
+              electricity_price, peak_price, off_peak_price, peak_hours,
+              location_rates_json or ""),
+        ttl=900,
+        fn=lambda: _charging_cost_report_compute(
+            effective_car_id, days, start_iso, end_iso, electricity_price,
+            peak_price, off_peak_price, peak_hours, location_rates),
+    )
+
+
+async def _charging_cost_report_compute(
+    effective_car_id: int,
+    days: int,
+    start_iso: str,
+    end_iso: str,
+    electricity_price: float | None,
+    peak_price: float | None,
+    off_peak_price: float | None,
+    peak_hours: str,
+    location_rates: dict,
+) -> str:
+    rows = await _query_async(
+        """
+        /* v13:cost_report_sessions */
+        SELECT cp.id, cp.start_date, cp.charge_energy_added, cp.cost,
+               COALESCE(gf.name, a.display_name, 'Unknown') AS location
+        FROM charging_processes cp
+        LEFT JOIN geofences gf ON gf.id = cp.geofence_id
+        LEFT JOIN addresses a ON a.id = cp.address_id
+        WHERE cp.car_id = %s AND cp.end_date IS NOT NULL
+          AND cp.start_date >= %s AND cp.start_date < %s
+        ORDER BY cp.start_date ASC
+        """,
+        (effective_car_id, start_iso, end_iso),
+    )
+    rows = list(rows or [])
+    calc = _calc_charging_costs(rows, {
+        "electricity_price": electricity_price,
+        "peak_price": peak_price,
+        "off_peak_price": off_peak_price,
+        "peak_hours": peak_hours,
+        "location_rates": location_rates,
+    })
+    result = {
+        "period": {"days": days, "start": start_iso, "end": end_iso},
+        **calc,
+        "markdown_table": _cost_report_markdown_table(calc),
+    }
+    if not rows:
+        result["message"] = "No completed charging sessions in the selected period."
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
 # -- Entry point ---------------------------------------------------------------
 
 if __name__ == "__main__":
