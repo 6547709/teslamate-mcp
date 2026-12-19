@@ -85,13 +85,14 @@ Environment variables:
                             Unset = behave exactly as before (Nominatim only).
   TESLA_AMAP_TIMEOUT     -- AMAP request timeout seconds (default: 8)
 
-  # Weather (optional, v1.2.1) — QWeather 和风天气
-  QWEATHER_API_KEY       -- QWeather API KEY (classic auth). Enables tesla_weather,
-                            tesla_efficiency_by_weather and trip_cost weather
-                            correction. Unset = weather features disabled, no
-                            other behaviour changes.
+  # Weather — Open-Meteo (free, no key) by default; optional QWeather 和风天气
+  WEATHER_PROVIDER       -- auto (default: QWeather if configured, else
+                            Open-Meteo), open-meteo, qweather, or off.
+  TESLA_OPEN_METEO_TIMEOUT -- Open-Meteo request timeout seconds (default: 8)
+  QWEATHER_API_KEY       -- QWeather API KEY (classic auth). Optional; when set
+                            together with QWEATHER_API_HOST, auto mode uses
+                            QWeather instead of Open-Meteo.
   QWEATHER_API_HOST      -- Your dedicated API host, e.g. xxxx.re.qweatherapi.com
-                            (required since QWeather moved off public devapi).
   TESLA_QWEATHER_TIMEOUT -- QWeather request timeout seconds (default: 8)
   TESLA_WEATHER_SAMPLE_MAX -- Max drives sampled by efficiency_by_weather (default: 60)
 """
@@ -141,7 +142,7 @@ def _get_http_client(timeout: float = 10.0) -> httpx.AsyncClient:
 # Source of truth for this release. Bump this constant when tagging a new
 # release. Overridable at runtime via env (Docker build-arg) or git describe
 # for development checkouts.
-__version__ = "1.3.4"
+__version__ = "1.4.0"
 
 
 def _detect_version() -> str:
@@ -484,6 +485,28 @@ QWEATHER_API_HOST = _qw_host_raw
 QWEATHER_ENABLED = bool(QWEATHER_API_KEY and QWEATHER_API_HOST)
 QWEATHER_TIMEOUT = float(os.environ.get("TESLA_QWEATHER_TIMEOUT", "8"))
 
+# -- Open-Meteo (free, no API key) --------------------------------------------
+# Default weather source when QWeather is not configured. Free for
+# non-commercial use, ~10k calls/day, CC BY 4.0 attribution required.
+# Current weather + ERA5 historical archive (1940-present) both need no key.
+OPEN_METEO_API_URL = "https://api.open-meteo.com/v1/forecast"
+OPEN_METEO_ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
+OPEN_METEO_TIMEOUT = float(os.environ.get("TESLA_OPEN_METEO_TIMEOUT", "8"))
+OPEN_METEO_WIND_KMH = 39.0  # Beaufort force 6; classify clear/cloudy as wind above this
+WEATHER_PROVIDER = os.environ.get("WEATHER_PROVIDER", "auto").strip().lower()
+
+
+def _weather_provider() -> str | None:
+    """Resolve active weather provider: 'qweather', 'open-meteo', or None (off)."""
+    mode = str(WEATHER_PROVIDER or "auto").strip().lower()
+    if mode in ("off", "none", "disabled", "false", "0"):
+        return None
+    if mode in ("qweather", "qw"):
+        return "qweather" if QWEATHER_ENABLED else None
+    if mode in ("open-meteo", "openmeteo", "open_meteo"):
+        return "open-meteo"
+    return "qweather" if QWEATHER_ENABLED else "open-meteo"
+
 # Map QWeather condition text (Chinese, returned in `text`) to a coarse bucket
 # used by efficiency analysis & trip-cost correction. QWeather also returns a
 # numeric `icon` code; we classify on the human text because it is stable and
@@ -507,6 +530,75 @@ def _classify_weather(text: str | None) -> str:
     if any(k in t for k in ("云", "阴", "cloud", "overcast")):
         return "cloudy"
     return "other"
+
+
+# WMO weather interpretation codes used by Open-Meteo.
+_WMO_WEATHER: dict[int, tuple[str, str]] = {
+    0: ("Clear sky", "clear"),
+    1: ("Mainly clear", "clear"),
+    2: ("Partly cloudy", "cloudy"),
+    3: ("Overcast", "cloudy"),
+    45: ("Fog", "fog"),
+    48: ("Depositing rime fog", "fog"),
+    51: ("Light drizzle", "rain"),
+    53: ("Moderate drizzle", "rain"),
+    55: ("Dense drizzle", "rain"),
+    56: ("Light freezing drizzle", "rain"),
+    57: ("Dense freezing drizzle", "rain"),
+    61: ("Slight rain", "rain"),
+    63: ("Moderate rain", "rain"),
+    65: ("Heavy rain", "rain"),
+    66: ("Light freezing rain", "rain"),
+    67: ("Heavy freezing rain", "rain"),
+    71: ("Slight snow", "snow"),
+    73: ("Moderate snow", "snow"),
+    75: ("Heavy snow", "snow"),
+    77: ("Snow grains", "snow"),
+    80: ("Slight rain showers", "rain"),
+    81: ("Moderate rain showers", "rain"),
+    82: ("Violent rain showers", "rain"),
+    85: ("Slight snow showers", "snow"),
+    86: ("Heavy snow showers", "snow"),
+    95: ("Thunderstorm", "rain"),
+    96: ("Thunderstorm with hail", "rain"),
+    99: ("Thunderstorm with heavy hail", "rain"),
+}
+
+
+def _wmo_weather_info(code) -> tuple[str, str]:
+    """Map an Open-Meteo WMO weather code to (description, bucket)."""
+    try:
+        return _WMO_WEATHER.get(int(code), ("Unknown", "other"))
+    except (TypeError, ValueError):
+        return ("Unknown", "other")
+
+
+_COMPASS_DIRS = (
+    "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+    "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW",
+)
+
+
+def _compass_dir(degrees) -> str | None:
+    """Convert wind direction in degrees to a 16-point compass label."""
+    try:
+        deg = float(degrees) % 360.0
+    except (TypeError, ValueError):
+        return None
+    return _COMPASS_DIRS[int((deg + 11.25) // 22.5) % 16]
+
+
+def _beaufort_scale(speed_kmh) -> int | None:
+    """Convert wind speed in km/h to Beaufort force 0-12."""
+    try:
+        v = max(0.0, float(speed_kmh))
+    except (TypeError, ValueError):
+        return None
+    thresholds = (1, 6, 12, 20, 29, 39, 50, 62, 75, 89, 103, 118)
+    for i, limit in enumerate(thresholds):
+        if v < limit:
+            return i
+    return 12
 
 
 # NOTE (v1.2.3): weather no longer corrects the energy/cost estimate. It used to
@@ -1567,6 +1659,175 @@ async def _qweather_historical(location_id: str, date_yyyymmdd: str) -> dict | N
         "text": rep_text,
         "bucket": best_bucket,
     }
+
+
+# -- Open-Meteo weather provider (free, no API key) ---------------------------
+
+async def _openmeteo_get(url: str, params: dict) -> dict | None:
+    try:
+        client = _get_http_client(timeout=OPEN_METEO_TIMEOUT)
+        resp = await client.get(url, params=params)
+        resp.raise_for_status()
+        data = resp.json()
+    except (httpx.HTTPError, ValueError) as e:
+        _log.warning(f"[WEATHER] Open-Meteo request failed: {e}")
+        return None
+    if not isinstance(data, dict) or data.get("error"):
+        _log.warning(f"[WEATHER] Open-Meteo error: {data.get('reason') if isinstance(data, dict) else data}")
+        return None
+    return data
+
+
+async def _openmeteo_now(lat: float, lon: float) -> dict | None:
+    """Real-time weather from Open-Meteo at a WGS-84 coordinate."""
+    data = await _openmeteo_get(OPEN_METEO_API_URL, {
+        "latitude": round(float(lat), 4),
+        "longitude": round(float(lon), 4),
+        "current": (
+            "temperature_2m,relative_humidity_2m,apparent_temperature,"
+            "precipitation,weather_code,pressure_msl,wind_speed_10m,"
+            "wind_direction_10m,wind_gusts_10m,visibility"
+        ),
+        "timezone": "auto",
+        "wind_speed_unit": "kmh",
+    })
+    if data is None:
+        return None
+    current = data.get("current") or {}
+    if not current:
+        return None
+    text, bucket = _wmo_weather_info(current.get("weather_code"))
+    wind_kmh = current.get("wind_speed_10m")
+    if bucket in ("clear", "cloudy", "other"):
+        try:
+            if float(wind_kmh or 0) >= OPEN_METEO_WIND_KMH:
+                bucket, text = "wind", "Windy"
+        except (TypeError, ValueError):
+            pass
+    vis_m = current.get("visibility")
+    try:
+        vis_km = round(float(vis_m) / 1000.0, 1) if vis_m is not None else None
+    except (TypeError, ValueError):
+        vis_km = None
+    try:
+        wind_speed = round(float(wind_kmh), 1) if wind_kmh is not None else None
+    except (TypeError, ValueError):
+        wind_speed = wind_kmh
+    wind_scale = _beaufort_scale(wind_kmh)
+    return {
+        "temp": current.get("temperature_2m"),
+        "feelsLike": current.get("apparent_temperature"),
+        "humidity": current.get("relative_humidity_2m"),
+        "windDir": _compass_dir(current.get("wind_direction_10m")),
+        "windScale": str(wind_scale) if wind_scale is not None else None,
+        "windSpeed": wind_speed,
+        "precip": current.get("precipitation"),
+        "text": text,
+        "bucket": bucket,
+        "pressure": current.get("pressure_msl"),
+        "vis": vis_km,
+        "provider": "open-meteo",
+    }
+
+
+async def _openmeteo_historical(lat: float, lon: float, date_yyyymmdd: str) -> dict | None:
+    """Daily historical weather from Open-Meteo archive for one date."""
+    try:
+        day = datetime.strptime(str(date_yyyymmdd), "%Y%m%d")
+    except (TypeError, ValueError):
+        return None
+    date_iso = day.strftime("%Y-%m-%d")
+    data = await _openmeteo_get(OPEN_METEO_ARCHIVE_URL, {
+        "latitude": round(float(lat), 4),
+        "longitude": round(float(lon), 4),
+        "start_date": date_iso,
+        "end_date": date_iso,
+        "hourly": (
+            "temperature_2m,precipitation,weather_code,wind_speed_10m,"
+            "relative_humidity_2m,pressure_msl"
+        ),
+        "timezone": "auto",
+        "wind_speed_unit": "kmh",
+    })
+    if data is None:
+        return None
+    hourly = data.get("hourly") or {}
+    temps_raw = hourly.get("temperature_2m") or []
+    precs_raw = hourly.get("precipitation") or []
+    codes_raw = hourly.get("weather_code") or []
+    winds_raw = hourly.get("wind_speed_10m") or []
+    hums_raw = hourly.get("relative_humidity_2m") or []
+    press_raw = hourly.get("pressure_msl") or []
+
+    def _floats(vals):
+        out = []
+        for v in vals or []:
+            try:
+                out.append(float(v))
+            except (TypeError, ValueError):
+                pass
+        return out
+
+    temps = _floats(temps_raw)
+    if not temps:
+        return None
+    precs = _floats(precs_raw)
+    hums = _floats(hums_raw)
+    presses = _floats(press_raw)
+
+    severity = {"snow": 5, "rain": 4, "fog": 3, "wind": 2, "cloudy": 1, "clear": 0, "other": 0}
+    best_bucket = "clear"
+    best_sev = -1
+    rep_text = None
+    for i, code in enumerate(codes_raw or []):
+        if code is None:
+            continue
+        text, bucket = _wmo_weather_info(code)
+        try:
+            wind = float(winds_raw[i]) if i < len(winds_raw) and winds_raw[i] is not None else 0.0
+        except (TypeError, ValueError):
+            wind = 0.0
+        if bucket in ("clear", "cloudy", "other") and wind >= OPEN_METEO_WIND_KMH:
+            bucket, text = "wind", "Windy"
+        sev = severity.get(bucket, 0)
+        if sev > best_sev:
+            best_sev, best_bucket, rep_text = sev, bucket, text
+    total_precip = round(sum(precs), 2) if precs else 0.0
+    if best_bucket in ("clear", "cloudy", "other") and total_precip > 0.5:
+        best_bucket, rep_text = "rain", rep_text or "Precipitation"
+    return {
+        "tempMax": round(max(temps), 1),
+        "tempMin": round(min(temps), 1),
+        "humidity": round(sum(hums) / len(hums)) if hums else None,
+        "precip": total_precip,
+        "pressure": round(sum(presses) / len(presses), 1) if presses else None,
+        "text": rep_text,
+        "bucket": best_bucket,
+        "provider": "open-meteo",
+    }
+
+
+async def _weather_now(lat: float, lon: float) -> dict | None:
+    """Dispatch current weather to the active provider."""
+    provider = _weather_provider()
+    if provider == "qweather":
+        return await _qweather_now(lat, lon)
+    if provider == "open-meteo":
+        return await _openmeteo_now(lat, lon)
+    return None
+
+
+async def _weather_historical(lat: float, lon: float, date_yyyymmdd: str) -> dict | None:
+    """Dispatch historical weather to the active provider."""
+    provider = _weather_provider()
+    if provider == "qweather":
+        loc_id = await _qweather_locationid(lat, lon)
+        if not loc_id:
+            return None
+        return await _qweather_historical(loc_id, date_yyyymmdd)
+    if provider == "open-meteo":
+        return await _openmeteo_historical(lat, lon, date_yyyymmdd)
+    return None
 
 
 # -- Result-level cache for slow aggregate tools --------------------------------
@@ -3785,10 +4046,10 @@ async def tesla_trip_cost(
     # the driver's awareness. Skipped entirely (no note) when weather is disabled
     # or unavailable — zero impact on the estimate either way.
     weather_note = None
-    if QWEATHER_ENABLED:
+    if _weather_provider():
         origin_w, dest_w = await asyncio.gather(
-            _qweather_now(pos["latitude"], pos["longitude"]),
-            _qweather_now(dest_lat, dest_lon),
+            _weather_now(pos["latitude"], pos["longitude"]),
+            _weather_now(dest_lat, dest_lon),
         )
         w_lines = []
         if origin_w is not None:
@@ -3801,6 +4062,8 @@ async def tesla_trip_cost(
             )
         if w_lines:
             weather_note = "🌦️ Current weather (for reference only):\n" + "\n".join(w_lines)
+            if _weather_provider() == "open-meteo":
+                weather_note += "\n  (Weather data by Open-Meteo.com)"
 
     if USE_METRIC_UNITS:
         wh_per_km = 180  # default Wh/km
@@ -3883,23 +4146,26 @@ async def tesla_trip_cost(
 
 @mcp.tool()
 async def tesla_weather(car_id: int | None = None) -> str:
-    """Current weather at the car's location (via QWeather 和风天气).
+    """Current weather at the car's location (Open-Meteo by default, or QWeather).
 
     Uses the vehicle's latest GPS position to fetch real-time weather —
     temperature, feels-like, humidity, wind, precipitation, visibility,
     conditions. Complements TeslaMate's single `outside_temp` sensor.
 
-    Requires QWEATHER_API_KEY + QWEATHER_API_HOST env vars; otherwise returns
-    a friendly hint and changes nothing else.
+    Open-Meteo works out of the box with no API key. Set QWEATHER_API_KEY +
+    QWEATHER_API_HOST to use QWeather in auto mode, or set
+    WEATHER_PROVIDER=off to disable weather lookups entirely.
 
     Args:
         car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
     """
     _log.info("[TOOL] tesla_weather called")
-    if not QWEATHER_ENABLED:
+    provider = _weather_provider()
+    if provider is None:
         return (
-            "❌ Weather is not configured. Set QWEATHER_API_KEY and "
-            "QWEATHER_API_HOST (e.g. xxxx.re.qweatherapi.com) to enable. "
+            "❌ Weather is disabled (WEATHER_PROVIDER=off, or QWeather selected "
+            "without QWEATHER_API_KEY/QWEATHER_API_HOST). Unset WEATHER_PROVIDER "
+            "to use free Open-Meteo, or set WEATHER_PROVIDER=open-meteo. "
             "TeslaMate's outside_temp sensor is unaffected."
         )
     effective_car_id = car_id if car_id is not None else CAR_ID
@@ -3916,11 +4182,11 @@ async def tesla_weather(car_id: int | None = None) -> str:
 
     lat = float(pos["latitude"])
     lon = float(pos["longitude"])
-    w = await _qweather_now(lat, lon)
+    w = await _weather_now(lat, lon)
     if w is None:
         return "❌ Weather service unavailable right now. Try again later."
 
-    # Units: QWeather returns metric (°C, km/h, mm). Convert for imperial display.
+    # Units: providers return metric (°C, km/h, mm). Convert for imperial display.
     temp_c = w.get("temp")
     feels_c = w.get("feelsLike")
     bucket_emoji = {
@@ -3965,6 +4231,8 @@ async def tesla_weather(car_id: int | None = None) -> str:
         lines.append(f"Precipitation: {w.get('precip')} mm")
     if w.get("pressure") is not None:
         lines.append(f"Pressure: {w.get('pressure')} hPa")
+    if provider == "open-meteo":
+        lines.append("\n*Weather data by Open-Meteo.com*")
 
     # v1.2.3: weather is informational only — no energy-impact estimate here.
     return "\n".join(lines)
@@ -4062,22 +4330,22 @@ async def _efficiency_by_temp_compute(effective_car_id: int) -> str:
 
 @mcp.tool()
 async def tesla_efficiency_by_weather(days: int = 90, car_id: int | None = None) -> str:
-    """Efficiency grouped by weather condition (via QWeather historical data).
+    """Efficiency grouped by weather condition (Open-Meteo or QWeather historical).
 
     Unlike tesla_efficiency_by_temp (which only buckets by outside_temp), this
     back-fills each drive's *actual weather* (clear/rain/snow/fog/wind) from
-    QWeather's historical API and shows how conditions — not just temperature —
+    historical weather data and shows how conditions — not just temperature —
     affect consumption. Same 5°C day can differ hugely: dry-clear vs rain/snow.
 
     Method (no database writes):
       1. Pull recent drives with start/end coords, time, and ideal-range delta.
-      2. For each drive use its midpoint coordinate + mid-time to resolve a
-         QWeather LocationID (cached) then daily historical weather (cached).
+      2. For each drive use its midpoint coordinate + date to fetch daily
+         historical weather (Open-Meteo archive by default; QWeather optional).
       3. Bucket the drive by weather and aggregate kWh / distance per bucket.
 
     To stay within API limits only the most recent drives are sampled
-    (TESLA_WEATHER_SAMPLE_MAX, default 60). Requires QWEATHER_API_KEY +
-    QWEATHER_API_HOST; otherwise returns a friendly hint.
+    (TESLA_WEATHER_SAMPLE_MAX, default 60). Open-Meteo needs no API key;
+    QWeather requires QWEATHER_API_KEY + QWEATHER_API_HOST.
 
     Args:
         days: Look-back window in days (default: 90)
@@ -4088,11 +4356,13 @@ async def tesla_efficiency_by_weather(days: int = 90, car_id: int | None = None)
     cfg_err = _check_car_config(effective_car_id)
     if cfg_err:
         return cfg_err
-    if not QWEATHER_ENABLED:
+    provider = _weather_provider()
+    if provider is None:
         return (
-            "❌ Weather analysis needs QWEATHER_API_KEY + QWEATHER_API_HOST "
-            "(e.g. xxxx.re.qweatherapi.com). Use tesla_efficiency_by_temp for "
-            "the temperature-only curve, which needs no weather API."
+            "❌ Weather analysis is disabled (WEATHER_PROVIDER=off, or QWeather "
+            "selected without QWEATHER_API_KEY/QWEATHER_API_HOST). Unset "
+            "WEATHER_PROVIDER to use free Open-Meteo, or use "
+            "tesla_efficiency_by_temp for the temperature-only curve."
         )
     try:
         days = _validate_days(days)
@@ -4102,7 +4372,7 @@ async def tesla_efficiency_by_weather(days: int = 90, car_id: int | None = None)
     # Cache the whole computed result 6h — historical weather never changes and
     # the API calls are the expensive part.
     return await _cached_result(
-        _vkey("efw", effective_car_id, days),
+        _vkey("efw", effective_car_id, days, provider),
         ttl=21600,
         fn=lambda: _efficiency_by_weather_compute(effective_car_id, days),
     )
@@ -4134,14 +4404,15 @@ async def _efficiency_by_weather_compute(effective_car_id: int, days: int) -> st
         return "Not enough driving data in this period for weather analysis."
 
     # Aggregate per weather bucket.
+    provider = _weather_provider() or "qweather"
     buckets: dict[str, dict] = {}
     sampled = 0
     geocoded = 0
-    # Per-(locid,date) historical cache for this run (avoid repeat API calls).
+    # Per-(grid,date) historical cache for this run (avoid repeat API calls).
     hist_cache: dict[str, dict | None] = {}
     # OPT-12: pre-compute (mlat, mlon, date_str) per row, dedupe by grid key
-    # and (locid, date) so we can fire _qweather_locationid / _qweather_historical
-    # in parallel via asyncio.gather instead of N sequential awaits.
+    # and (grid, date) so we can fire historical lookups in parallel via
+    # asyncio.gather instead of N sequential awaits.
     prepped: list[dict] = []
     for r in rows:
         slat, slon = r.get("slat"), r.get("slon")
@@ -4165,54 +4436,31 @@ async def _efficiency_by_weather_compute(effective_car_id: int, days: int) -> st
         date_str = sd.strftime("%Y%m%d")
         prepped.append({"r": r, "mlat": mlat, "mlon": mlon, "date_str": date_str})
 
-    # Dedupe LocationID lookups by 0.05° grid (same as _qweather_locationid cache)
-    grid_keys: dict[str, tuple[float, float]] = {}
+    # Dedupe historical calls by (grid, date) and fire in parallel.
+    hist_keys: dict[str, tuple[float, float, str]] = {}
     for p in prepped:
         gk = f"{round(p['mlat'], 2)},{round(p['mlon'], 2)}"
-        if gk not in grid_keys:
-            grid_keys[gk] = (p["mlat"], p["mlon"])
-    if grid_keys:
-        gk_list = list(grid_keys.keys())
-        locid_results = await asyncio.gather(
-            *[_qweather_locationid(lat, lon) for lat, lon in (grid_keys[k] for k in gk_list)],
-            return_exceptions=True,
-        )
-        locid_map = dict(zip(gk_list, locid_results))
-    else:
-        locid_map = {}
-
-    # Dedupe historical calls by (locid, date) and fire in parallel
-    hist_keys: dict[str, tuple[str, str]] = {}
-    for p in prepped:
-        gk = f"{round(p['mlat'], 2)},{round(p['mlon'], 2)}"
-        loc_id = locid_map.get(gk)
-        if isinstance(loc_id, Exception) or not loc_id:
-            continue
-        hk = f"{loc_id}:{p['date_str']}"
+        hk = f"{gk}:{p['date_str']}"
         if hk not in hist_keys:
-            hist_keys[hk] = (loc_id, p["date_str"])
+            hist_keys[hk] = (p["mlat"], p["mlon"], p["date_str"])
     if hist_keys:
         hk_list = list(hist_keys.keys())
         hist_results = await asyncio.gather(
-            *[_qweather_historical(lid, dt) for lid, dt in (hist_keys[k] for k in hk_list)],
+            *[_weather_historical(lat, lon, dt)
+              for lat, lon, dt in (hist_keys[k] for k in hk_list)],
             return_exceptions=True,
         )
         for k, v in zip(hk_list, hist_results):
             hist_cache[k] = None if isinstance(v, Exception) else v
-    else:
-        pass  # hist_cache stays empty
 
     # Now iterate prepped rows using cached results
     for p in prepped:
         gk = f"{round(p['mlat'], 2)},{round(p['mlon'], 2)}"
-        loc_id = locid_map.get(gk)
-        if isinstance(loc_id, Exception) or not loc_id:
-            continue
-        geocoded += 1
-        hkey = f"{loc_id}:{p['date_str']}"
+        hkey = f"{gk}:{p['date_str']}"
         hist = hist_cache.get(hkey)
         if hist is None:
             continue
+        geocoded += 1
         bucket = hist.get("bucket") or "other"
         sampled += 1
         agg = buckets.setdefault(bucket, {"trips": 0, "km": 0.0, "kwh": 0.0})
@@ -4223,7 +4471,7 @@ async def _efficiency_by_weather_compute(effective_car_id: int, days: int) -> st
     if not buckets:
         return (
             "Could not back-fill weather for the sampled drives "
-            "(no LocationID/historical match or API limit). Try a shorter period."
+            "(no historical match or API limit). Try a shorter period."
         )
 
     label = {
@@ -4239,7 +4487,8 @@ async def _efficiency_by_weather_compute(effective_car_id: int, days: int) -> st
 
     unit_e = "Wh/km" if USE_METRIC_UNITS else "Wh/mi"
     unit_d = "km" if USE_METRIC_UNITS else "Miles"
-    lines = ["**Efficiency by Weather** (QWeather historical)\n"]
+    provider_label = "Open-Meteo historical" if provider == "open-meteo" else "QWeather historical"
+    lines = [f"**Efficiency by Weather** ({provider_label})\n"]
     lines.append(f"{'Condition':<14} {'Trips':>6} {unit_e:>8} {unit_d:>10}")
     lines.append("-" * 42)
     # Compute a clear-weather baseline for relative comparison.
@@ -4270,9 +4519,13 @@ async def _efficiency_by_weather_compute(effective_car_id: int, days: int) -> st
         if deltas:
             lines.append("\nvs clear: " + ", ".join(deltas))
 
+    if provider == "open-meteo":
+        source_note = "天气来自 Open-Meteo 历史数据 (Weather data by Open-Meteo.com)"
+    else:
+        source_note = "天气来自和风历史数据"
     lines.append(
         f"\n*采样 {sampled} 段行程（最多 {sample_max}）；能耗基于续航差值估算。"
-        f"天气来自和风历史数据，按行程中点坐标+日期回填。*"
+        f"{source_note}，按行程中点坐标+日期回填。*"
     )
     return "\n".join(lines)
 
@@ -5088,10 +5341,10 @@ async def _vampire_drain_compute(effective_car_id, days, date_from_dt, date_to_d
 
     # v1.2.3: attach current weather at the parking location for the top drain
     # events AND every camping-mode event (display-only). Grid-dedup so the same
-    # spot isn't looked up twice. Silently skipped when QWeather is disabled or
+    # spot isn't looked up twice. Silently skipped when weather is disabled or
     # the row has no coordinates.
     park_weather: dict[int, str] = {}
-    if QWEATHER_ENABLED:
+    if _weather_provider():
         seen: dict[str, str] = {}
         # Combine criteria, preserving order: top-N first (visual priority),
         # then any camping-mode event not already covered. Manual id-based
@@ -5117,13 +5370,13 @@ async def _vampire_drain_compute(effective_car_id, days, date_from_dt, date_to_d
         if unique_geo:
             keys = list(unique_geo.keys())
             weather_results = await asyncio.gather(
-                *[_qweather_now(lat, lon) for lat, lon in (unique_geo[k] for k in keys)],
+                *[_weather_now(lat, lon) for lat, lon in (unique_geo[k] for k in keys)],
                 return_exceptions=True,
             )
             for k, w in zip(keys, weather_results):
                 # Skip exceptions (treat as no weather) but log
                 if isinstance(w, Exception):
-                    _log.debug(f"[QWeather] {k} failed: {w}")
+                    _log.debug(f"[Weather] {k} failed: {w}")
                     seen[k] = ""
                 else:
                     seen[k] = _format_current_weather(w) if w is not None else ""
@@ -5164,6 +5417,8 @@ async def _vampire_drain_compute(effective_car_id, days, date_from_dt, date_to_d
         lines.append("Slightly elevated -- sentry mode active?")
     else:
         lines.append("Normal range for a parked Tesla")
+    if park_weather and _weather_provider() == "open-meteo":
+        lines.append("\nWeather data by Open-Meteo.com")
 
     return "\n".join(lines)
 

@@ -9,6 +9,48 @@
 
 All notable changes are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-19
+
+### 中文
+
+天气功能接入免费 Open-Meteo —— **0 项数据库改动**。
+
+#### ✨ 新增
+
+- 默认天气源改为 **Open-Meteo**（非商用免费、无需注册和 API Key，约 10,000 次/天）：
+  - `tesla_weather` 实时天气开箱即用
+  - `tesla_efficiency_by_weather` 使用 Open-Meteo 历史归档回填历史天气
+  - `tesla_trip_cost` / `tesla_vampire_drain` 的天气展示自动生效
+- 新增环境变量：
+  - `WEATHER_PROVIDER=auto`（默认；配置了和风则优先和风，否则 Open-Meteo）、`open-meteo`、`qweather`、`off`
+  - `TESLA_OPEN_METEO_TIMEOUT`（默认 8 秒）
+- 保留和风天气（QWeather）作为可选后端；Open-Meteo 输出附带数据来源署名（CC BY 4.0）
+
+#### 🐛 修复 / 改进
+
+- Open-Meteo WMO 天气码映射到 clear / cloudy / rain / snow / fog / wind 分组，并补充风力、风向、能见度等字段
+- 回归测试增至 **395 项，全部通过**
+
+### English
+
+Free Open-Meteo weather provider — **0 database changes**.
+
+#### ✨ Added
+
+- Default weather source is now **Open-Meteo** (free for non-commercial use, no signup or API key, ~10k calls/day):
+  - `tesla_weather` real-time weather works out of the box
+  - `tesla_efficiency_by_weather` back-fills historical weather from Open-Meteo's archive API
+  - `tesla_trip_cost` / `tesla_vampire_drain` weather display activates automatically
+- New environment variables:
+  - `WEATHER_PROVIDER=auto` (default: QWeather if configured, else Open-Meteo), `open-meteo`, `qweather`, or `off`
+  - `TESLA_OPEN_METEO_TIMEOUT` (default 8s)
+- QWeather remains available as an optional backend; Open-Meteo outputs include the required CC BY 4.0 data credit
+
+#### 🐛 Fixes / Improvements
+
+- Maps Open-Meteo WMO weather codes to clear / cloudy / rain / snow / fog / wind buckets and fills wind, direction, visibility, pressure and humidity fields
+- Regression tests now at **395 checks passing**
+
 ## [1.3.4] - 2026-12-19
 
 ### 中文

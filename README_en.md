@@ -19,6 +19,8 @@ A Model Context Protocol (MCP) server providing Tesla vehicle analytics through 
 > **v1.3.3 patch (2026-12-19)**: micro drives under 0.1 km no longer show absurd energy estimates.
 >
 > **v1.3.4 patch (2026-12-19)**: fixed `tesla_monthly_summary` failing with a parameter-formatting error because its vampire CTE template was not expanded; `tesla_savings` now scopes "this month" to the `TIMEZONE` local calendar month; `get_charging_vintage_data` now returns the session ID when an explicit `charge_id` is supplied.
+>
+> **v1.4.0 update (2026-12-19)**: weather now defaults to **free Open-Meteo** — `tesla_weather`, `tesla_efficiency_by_weather`, and trip/vampire weather display work with no API key. QWeather is still supported; `WEATHER_PROVIDER=auto|open-meteo|qweather|off` selects the provider.
 
 ### 🆕 19 new tools
 
@@ -43,7 +45,7 @@ A Model Context Protocol (MCP) server providing Tesla vehicle analytics through 
 ### 🔄 Deploy
 
 ```bash
-docker pull ghcr.io/6547709/teslamate-mcp:1.3.4   # or :latest
+docker pull ghcr.io/6547709/teslamate-mcp:1.4.0   # or :latest
 ```
 
 ---
@@ -159,18 +161,18 @@ Multi-arch image: **linux/amd64 + linux/arm64**. Full list in [CHANGELOG.md](CHA
 |------|-------------|
 | `tesla_efficiency` | Energy consumption trends (Wh/km weekly averages) |
 | `tesla_efficiency_by_temp` | Efficiency curve by outside temperature |
-| `tesla_efficiency_by_weather` | **Efficiency grouped by actual weather (clear/rain/snow/fog/wind) · requires QWeather** |
+| `tesla_efficiency_by_weather` | **Efficiency grouped by actual weather (clear/rain/snow/fog/wind) · free Open-Meteo by default, QWeather optional** |
 | `tesla_monthly_report` | Monthly driving report with comparison to previous month |
 | `tesla_monthly_summary` | Monthly summary table (distance / kWh / cost / efficiency) |
 
-### 🌦️ Weather (requires QWeather API)
+### 🌦️ Weather (free Open-Meteo by default; QWeather optional)
 
 | Tool | Description |
 |------|-------------|
 | `tesla_weather` | **Real-time weather at the car's location (temp / feels-like / humidity / wind / precipitation / visibility / conditions)** |
 | `tesla_efficiency_by_weather` | **Efficiency grouped by actual weather (back-fills historical weather, shows delta vs clear)** |
 
-> 💡 Weather features require `QWEATHER_API_KEY` + `QWEATHER_API_HOST` (apply for your own — see config below). When unset, these two tools return a friendly hint and nothing else changes. Once configured, `tesla_trip_cost` also auto-corrects its electricity estimate by the destination's current weather (rain +15% / snow +30% / fog +10% / wind +12%).
+> 💡 Weather features **work out of the box**: the default provider is free [Open-Meteo](https://open-meteo.com/) with no API key (free for non-commercial use; attribution shown in output), covering both real-time and historical weather. You can optionally set `QWEATHER_API_KEY` + `QWEATHER_API_HOST` to use QWeather instead (auto mode prefers QWeather when configured), or set `WEATHER_PROVIDER=off` to disable weather lookups. Weather appears in `tesla_trip_cost` and `tesla_vampire_drain` for reference only (it does not change energy estimates); `tesla_efficiency_by_weather` also shows deltas vs clear weather.
 
 ### 💰 Savings & Eco
 
@@ -324,7 +326,10 @@ services:
       #   Apply: https://lbs.amap.com -> Create app -> generate a "Web服务 / Web Service" key
       # - AMAP_API_KEY=xxx***                          # your AMAP Web-Service key
       # - TESLA_AMAP_TIMEOUT=8                          # optional, request timeout (s)
-      # QWeather (和风天气): enables tesla_weather, tesla_efficiency_by_weather, trip-cost weather correction
+      # Weather: default is free Open-Meteo (no API key needed) and works out of the box
+      # - WEATHER_PROVIDER=auto            # auto (default: QWeather if configured, else Open-Meteo) / open-meteo / qweather / off
+      # - TESLA_OPEN_METEO_TIMEOUT=8       # optional, Open-Meteo request timeout (s)
+      # Optional: QWeather (和风天气) — auto mode prefers it when configured
       #   Apply: https://dev.qweather.com -> Console -> create a project -> get API Key + dedicated Host
       #   Note: you MUST use your account's dedicated host (e.g. xxxx.re.qweatherapi.com);
       #         the legacy public devapi/api.qweather.com now returns 403.
@@ -371,7 +376,8 @@ The features below require you to **apply for your own** API key / host. The `xx
 | Service | Enables | Required env vars | Apply at |
 |---------|---------|-------------------|----------|
 | **AMAP (高德)** | Chinese-address geocoding (more accurate `tesla_trip_cost`) | `AMAP_API_KEY` | [lbs.amap.com](https://lbs.amap.com) → Create app → **Web服务 / Web Service** key |
-| **QWeather (和风天气)** | `tesla_weather`, `tesla_efficiency_by_weather`, trip-cost weather correction | `QWEATHER_API_KEY` + `QWEATHER_API_HOST` | [dev.qweather.com](https://dev.qweather.com) → Console → create a project |
+| **Open-Meteo (free default)** | `tesla_weather`, `tesla_efficiency_by_weather`, trip/vampire weather display | none required | No signup (free for non-commercial use; data credit [open-meteo.com](https://open-meteo.com/) shown in output) |
+| **QWeather (和风天气, optional)** | Alternative real-time + historical weather provider | `QWEATHER_API_KEY` + `QWEATHER_API_HOST` | [dev.qweather.com](https://dev.qweather.com) → Console → create a project |
 
 > ⚠️ **QWeather note:** since 2024 you must use your account's **dedicated API host** (e.g. `xxxx.re.qweatherapi.com`); the legacy public `devapi/api.qweather.com` now returns `403 Invalid Host`. The host may include or omit the scheme / trailing slash — it's normalised automatically.
 
@@ -451,7 +457,7 @@ In your OpenClaw settings, add a new MCP server:
 
 ## Architecture
 
-Single-file Python server using **FastMCP**. All data comes directly from TeslaMate PostgreSQL (with optional AMAP / QWeather APIs for geocoding and weather enrichment):
+Single-file Python server using **FastMCP**. All data comes directly from TeslaMate PostgreSQL (with optional AMAP for geocoding; weather uses free Open-Meteo by default, optionally QWeather):
 
 ```
 ┌─────────────┐     ┌──────────────┐     ┌───────────┐     ┌────────────┐

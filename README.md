@@ -19,6 +19,8 @@
 > **v1.3.3 补丁（2026-12-19）**：微行程（<0.1 km）不再显示离谱能耗估算。
 >
 > **v1.3.4 补丁（2026-12-19）**：修复 `tesla_monthly_summary` 月度汇总 SQL 模板未展开导致的参数格式化报错；`tesla_savings` 本月统计改用 `TIMEZONE` 本地月边界；`get_charging_vintage_data` 指定 `charge_id` 时正确返回会话 ID。
+>
+> **v1.4.0 更新（2026-12-19）**：天气功能默认接入**免费 Open-Meteo**（无需 API Key 即可使用 `tesla_weather`、`tesla_efficiency_by_weather`、行程与掉电天气展示）；仍支持配置和风天气；新增 `WEATHER_PROVIDER=auto|open-meteo|qweather|off`。
 
 ### 🆕 新增 19 个工具
 
@@ -43,7 +45,7 @@
 ### 🔄 部署
 
 ```bash
-docker pull ghcr.io/6547709/teslamate-mcp:1.3.4   # 或 :latest
+docker pull ghcr.io/6547709/teslamate-mcp:1.4.0   # 或 :latest
 ```
 
 ---
@@ -93,18 +95,18 @@ docker pull ghcr.io/6547709/teslamate-mcp:1.3.4   # 或 :latest
 |------|------|
 | `tesla_efficiency` | 能耗趋势（Wh/km 每周平均） |
 | `tesla_efficiency_by_temp` | 不同温度下的能耗曲线 |
-| `tesla_efficiency_by_weather` | **按真实天气（晴/雨/雪/雾/大风）分组的能耗对比 · 需和风天气** |
+| `tesla_efficiency_by_weather` | **按真实天气（晴/雨/雪/雾/大风）分组的能耗对比 · 默认免费 Open-Meteo，可选和风** |
 | `tesla_monthly_report` | 月度驾驶报告（含上月对比） |
 | `tesla_monthly_summary` | 月度汇总表（里程/kWh/费用/能耗） |
 
-### 🌦️ 天气增强（需和风天气 API）
+### 🌦️ 天气增强（默认免费 Open-Meteo，可选和风天气）
 
 | 工具 | 说明 |
 |------|------|
 | `tesla_weather` | **车辆当前位置的实时天气（温度/体感/湿度/风力/降水/能见度/状况）** |
 | `tesla_efficiency_by_weather` | **按真实天气分组的能效分析（回填历史天气，展示相对晴天偏差）** |
 
-> 💡 天气功能需配置 `QWEATHER_API_KEY` + `QWEATHER_API_HOST`（需自行申请，见下方配置）。未配置时这两个工具返回友好提示，其余功能不受影响。此外，配置后 `tesla_trip_cost` 会按目的地实时天气自动修正电费估算（雨 +15% / 雪 +30% / 雾 +10% / 大风 +12%）。
+> 💡 天气功能**开箱即用**：默认使用免费、无需 API Key 的 [Open-Meteo](https://open-meteo.com/)（非商用免费，需注明数据来源），支持实时天气与历史天气回填。也可配置 `QWEATHER_API_KEY` + `QWEATHER_API_HOST` 改用和风天气（自动模式下配置后优先和风）；设置 `WEATHER_PROVIDER=off` 可完全关闭。天气信息会展示在 `tesla_trip_cost` 与 `tesla_vampire_drain` 中（仅展示，不改变能耗估算）；`tesla_efficiency_by_weather` 会额外显示相对晴天能耗偏差。
 
 ### 💰 省钱 & 环保
 
@@ -257,7 +259,10 @@ services:
       #   申请：https://lbs.amap.com → 创建应用 → 选「Web服务」类型 Key
       # - AMAP_API_KEY=xxx***                          # 你的高德 Web服务 Key
       # - TESLA_AMAP_TIMEOUT=8                          # 可选，请求超时（秒）
-      # 和风天气 / QWeather：启用 tesla_weather、tesla_efficiency_by_weather、行程成本天气修正
+      # 天气：默认使用免费 Open-Meteo（无需 API Key），开箱即用
+      # - WEATHER_PROVIDER=auto            # auto（默认：配了和风用和风，否则 Open-Meteo）/ open-meteo / qweather / off
+      # - TESLA_OPEN_METEO_TIMEOUT=8       # 可选，Open-Meteo 请求超时（秒）
+      # 可选：和风天气 / QWeather（配置后 auto 模式优先使用）
       #   申请：https://dev.qweather.com → 控制台 → 创建项目，获取 API Key + 账号专属 Host
       #   注意：必须用账号专属 Host（形如 xxxx.re.qweatherapi.com），旧公共域名返回 403
       # - QWEATHER_API_KEY=xxx***                       # 你的和风天气 API Key
@@ -303,7 +308,8 @@ services:
 | 服务 | 启用的功能 | 需要的环境变量 | 申请地址 |
 |------|-----------|---------------|----------|
 | **高德地图 / AMAP** | 中文地址地理编码（`tesla_trip_cost` 更精准） | `AMAP_API_KEY` | [lbs.amap.com](https://lbs.amap.com) → 创建应用 → 选「**Web服务**」类型 Key |
-| **和风天气 / QWeather** | `tesla_weather`、`tesla_efficiency_by_weather`、行程成本天气修正 | `QWEATHER_API_KEY` + `QWEATHER_API_HOST` | [dev.qweather.com](https://dev.qweather.com) → 控制台 → 创建项目 |
+| **Open-Meteo（默认免费）** | `tesla_weather`、`tesla_efficiency_by_weather`、行程/掉电天气展示 | 无需配置 | 无需申请（非商用免费；数据来源 [open-meteo.com](https://open-meteo.com/)，输出中已注明） |
+| **和风天气 / QWeather（可选）** | 替代 Open-Meteo 提供实时与历史天气 | `QWEATHER_API_KEY` + `QWEATHER_API_HOST` | [dev.qweather.com](https://dev.qweather.com) → 控制台 → 创建项目 |
 
 > ⚠️ **和风天气特别注意**：自 2024 年起必须使用账号**专属 API Host**（形如 `xxxx.re.qweatherapi.com`）；旧版公共域名 `devapi/api.qweather.com` 现已返回 `403 Invalid Host`。Host 可带或不带协议头 / 末尾斜杠，程序会自动归一化。
 
@@ -390,7 +396,7 @@ Uvicorn running on http://0.0.0.0:8080 (Press CTRL+C to quit)
 
 ## 工作原理
 
-单文件 Python 服务器，使用 **FastMCP** 框架。直接从 TeslaMate PostgreSQL 数据库读取所有数据（可选接入高德地图 / 和风天气 API 做地理编码与天气增强）：
+单文件 Python 服务器，使用 **FastMCP** 框架。直接从 TeslaMate PostgreSQL 数据库读取所有数据（可选接入高德地图做地理编码；天气默认使用免费 Open-Meteo，可选和风天气）：
 
 ```
 ┌─────────────┐     ┌──────────────┐     ┌───────────┐     ┌────────────┐

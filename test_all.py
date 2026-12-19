@@ -695,6 +695,8 @@ def test_unit():
     }
     saved_q = tesla._query
     saved_q1 = tesla._query_one
+    saved_wp = tesla.WEATHER_PROVIDER
+    tesla.WEATHER_PROVIDER = "off"  # weather is tested separately below
     tesla._query = lambda sql, params=(): [_high_rate_row]
     tesla._query_one = lambda sql, params=(): None
     try:
@@ -750,6 +752,7 @@ def test_unit():
     finally:
         tesla._query = saved_q
         tesla._query_one = saved_q1
+        tesla.WEATHER_PROVIDER = saved_wp
 
     # Regression: when QWeather is enabled AND there are multiple rows
     # (incl. camping events), the dedupe path must not crash with
@@ -1125,24 +1128,31 @@ async def test_tools():
     tools = await _get_tools()
     print(f"  (discovered {len(tools)} tools)")
     # Map tool name -> underlying python fn via module attributes
-    for t in tools:
-        name = t.name
-        fn = getattr(tesla, name, None)
-        if fn is None:
-            check(f"tool {name} resolvable", False, "no module attr")
-            continue
-        args = TOOL_ARGS.get(name, {})
-        try:
-            if inspect.iscoroutinefunction(fn):
-                res = await fn(**args)
-            else:
-                res = fn(**args)
-            check(f"tool {name}() returns str", isinstance(res, str) and len(res) > 0,
-                  f"type={type(res)}")
-        except Exception as e:  # noqa: BLE001
-            check(f"tool {name}() no exception", False, f"{type(e).__name__}: {e}")
-            if os.environ.get("TEST_VERBOSE"):
-                traceback.print_exc()
+    # Keep the offline smoke test from making real Open-Meteo network calls;
+    # dedicated Open-Meteo tests below stub the provider explicitly.
+    _saved_wp = tesla.WEATHER_PROVIDER
+    tesla.WEATHER_PROVIDER = "off"
+    try:
+        for t in tools:
+            name = t.name
+            fn = getattr(tesla, name, None)
+            if fn is None:
+                check(f"tool {name} resolvable", False, "no module attr")
+                continue
+            args = TOOL_ARGS.get(name, {})
+            try:
+                if inspect.iscoroutinefunction(fn):
+                    res = await fn(**args)
+                else:
+                    res = fn(**args)
+                check(f"tool {name}() returns str", isinstance(res, str) and len(res) > 0,
+                      f"type={type(res)}")
+            except Exception as e:  # noqa: BLE001
+                check(f"tool {name}() no exception", False, f"{type(e).__name__}: {e}")
+                if os.environ.get("TEST_VERBOSE"):
+                    traceback.print_exc()
+    finally:
+        tesla.WEATHER_PROVIDER = _saved_wp
 
 
 # =====================================================================
@@ -2572,9 +2582,188 @@ def test_v13_features():
           f"out={_vin_out.get('charge_id')}")
 
 
+def test_openmeteo_weather():
+    print("\n[Layer 1c] Open-Meteo weather provider tests")
+
+    check("WMO 0 -> clear", tesla._wmo_weather_info(0) == ("Clear sky", "clear"))
+    check("WMO 3 -> cloudy", tesla._wmo_weather_info(3)[1] == "cloudy")
+    check("WMO 45 -> fog", tesla._wmo_weather_info(45)[1] == "fog")
+    check("WMO 61 -> rain", tesla._wmo_weather_info(61)[1] == "rain")
+    check("WMO 75 -> snow", tesla._wmo_weather_info(75)[1] == "snow")
+    check("WMO 95 -> rain", tesla._wmo_weather_info(95)[1] == "rain")
+    check("WMO unknown -> other", tesla._wmo_weather_info(999)[1] == "other")
+    check("compass 289° -> WNW", tesla._compass_dir(289) == "WNW")
+    check("compass None -> None", tesla._compass_dir(None) is None)
+    check("beaufort 7.6 km/h -> force 2", tesla._beaufort_scale(7.6) == 2)
+    check("beaufort 120 km/h -> force 12", tesla._beaufort_scale(120) == 12)
+
+    saved_wp, saved_qw = tesla.WEATHER_PROVIDER, tesla.QWEATHER_ENABLED
+    try:
+        tesla.WEATHER_PROVIDER, tesla.QWEATHER_ENABLED = "auto", False
+        check("weather auto without QWeather -> open-meteo",
+              tesla._weather_provider() == "open-meteo")
+        tesla.QWEATHER_ENABLED = True
+        check("weather auto with QWeather -> qweather",
+              tesla._weather_provider() == "qweather")
+        tesla.WEATHER_PROVIDER = "open-meteo"
+        check("explicit open-meteo overrides QWeather",
+              tesla._weather_provider() == "open-meteo")
+        tesla.WEATHER_PROVIDER, tesla.QWEATHER_ENABLED = "qweather", False
+        check("explicit qweather without keys -> disabled",
+              tesla._weather_provider() is None)
+        tesla.WEATHER_PROVIDER = "off"
+        check("WEATHER_PROVIDER=off -> disabled",
+              tesla._weather_provider() is None)
+    finally:
+        tesla.WEATHER_PROVIDER, tesla.QWEATHER_ENABLED = saved_wp, saved_qw
+
+    saved_get = tesla._openmeteo_get
+    om_calls: list[tuple[str, dict]] = []
+
+    async def _fake_now_get(url, params):
+        om_calls.append((url, params))
+        return {"current": {
+            "temperature_2m": -12.3, "relative_humidity_2m": 34,
+            "apparent_temperature": -17.4, "precipitation": 0.0,
+            "weather_code": 0, "pressure_msl": 1038.4,
+            "wind_speed_10m": 7.6, "wind_direction_10m": 289,
+            "wind_gusts_10m": 22.0, "visibility": 30800.0,
+        }}
+
+    try:
+        tesla._openmeteo_get = _fake_now_get
+        _om_now = asyncio.run(tesla._openmeteo_now(43.8121, 125.373))
+    finally:
+        tesla._openmeteo_get = saved_get
+    check("openmeteo_now maps current weather fields",
+          bool(_om_now)
+          and om_calls and om_calls[0][0] == tesla.OPEN_METEO_API_URL
+          and _om_now["temp"] == -12.3 and _om_now["bucket"] == "clear"
+          and _om_now["vis"] == 30.8 and _om_now["windDir"] == "WNW"
+          and _om_now["windScale"] == "2"
+          and _om_now["provider"] == "open-meteo",
+          str(_om_now))
+
+    async def _fake_wind_get(url, params):
+        return {"current": {
+            "temperature_2m": 5.0, "relative_humidity_2m": 40,
+            "apparent_temperature": 1.0, "precipitation": 0.0,
+            "weather_code": 0, "pressure_msl": 1010.0,
+            "wind_speed_10m": 45.0, "wind_direction_10m": 180,
+            "wind_gusts_10m": 60.0, "visibility": 20000.0,
+        }}
+
+    try:
+        tesla._openmeteo_get = _fake_wind_get
+        _om_wind = asyncio.run(tesla._openmeteo_now(43.8, 125.3))
+    finally:
+        tesla._openmeteo_get = saved_get
+    check("openmeteo_now strong wind classified as wind bucket",
+          _om_wind["bucket"] == "wind" and _om_wind["text"] == "Windy",
+          str(_om_wind))
+
+    async def _fake_hist_get(url, params):
+        om_calls.append((url, params))
+        return {"hourly": {
+            "time": [f"2026-12-01T{h:02d}:00" for h in range(4)],
+            "temperature_2m": [-5.0, -3.0, -2.0, -1.0],
+            "precipitation": [0.0, 2.0, 1.0, 0.0],
+            "weather_code": [0, 61, 61, 0],
+            "wind_speed_10m": [10.0, 20.0, 50.0, 5.0],
+            "relative_humidity_2m": [60, 80, 90, 70],
+            "pressure_msl": [1010.0, 1011.0, 1012.0, 1013.0],
+        }}
+
+    try:
+        tesla._openmeteo_get = _fake_hist_get
+        _om_hist = asyncio.run(tesla._openmeteo_historical(43.81, 125.37, "20261201"))
+    finally:
+        tesla._openmeteo_get = saved_get
+    check("openmeteo_historical aggregates temps/precip/bucket",
+          bool(_om_hist)
+          and om_calls[-1][0] == tesla.OPEN_METEO_ARCHIVE_URL
+          and om_calls[-1][1]["start_date"] == "2026-12-01"
+          and _om_hist["tempMax"] == -1.0 and _om_hist["tempMin"] == -5.0
+          and _om_hist["precip"] == 3.0
+          and _om_hist["bucket"] == "rain"
+          and _om_hist["provider"] == "open-meteo",
+          str(_om_hist))
+
+    async def _fake_snow_get(url, params):
+        return {"hourly": {
+            "time": ["2026-12-01T00:00"], "temperature_2m": [-4.0],
+            "precipitation": [1.0], "weather_code": [75],
+            "wind_speed_10m": [10.0], "relative_humidity_2m": [80],
+            "pressure_msl": [1010.0],
+        }}
+
+    try:
+        tesla._openmeteo_get = _fake_snow_get
+        _om_snow = asyncio.run(tesla._openmeteo_historical(43.81, 125.37, "20261201"))
+    finally:
+        tesla._openmeteo_get = saved_get
+    check("openmeteo_historical snow bucket", _om_snow["bucket"] == "snow", str(_om_snow))
+
+    async def _fake_empty_get(url, params):
+        return {"hourly": {"time": [], "temperature_2m": [None]}}
+
+    try:
+        tesla._openmeteo_get = _fake_empty_get
+        _om_none = asyncio.run(tesla._openmeteo_historical(43.81, 125.37, "20261201"))
+    finally:
+        tesla._openmeteo_get = saved_get
+    check("openmeteo_historical empty data -> None", _om_none is None, str(_om_none))
+
+    saved_wp, saved_qw = tesla.WEATHER_PROVIDER, tesla.QWEATHER_ENABLED
+    saved_om_now, saved_om_hist = tesla._openmeteo_now, tesla._openmeteo_historical
+
+    async def _stub_om_now(lat, lon):
+        return _om_now
+
+    try:
+        tesla.WEATHER_PROVIDER = "open-meteo"
+        tesla._openmeteo_now = _stub_om_now
+        _tw_out = asyncio.run(tesla.tesla_weather())
+        check("tesla_weather works via Open-Meteo without key",
+              "Current Weather" in _tw_out and "-12.3°C" in _tw_out
+              and "Open-Meteo.com" in _tw_out,
+              _tw_out[:240])
+    finally:
+        tesla._openmeteo_now = saved_om_now
+
+    saved_qa = tesla._query_async
+
+    async def _fake_efw_query(sql, params=()):
+        return [
+            {"start_date": "2026-12-01T10:00:00+00:00", "kwh": 4.0, "km": 20.0,
+             "slat": 43.8, "slon": 125.3, "elat": 43.82, "elon": 125.35},
+            {"start_date": "2026-12-02T10:00:00+00:00", "kwh": 3.0, "km": 10.0,
+             "slat": 43.8, "slon": 125.3, "elat": 43.82, "elon": 125.35},
+        ]
+
+    async def _fake_weather_hist(lat, lon, date_str):
+        return {"bucket": "clear" if date_str == "20261201" else "snow"}
+
+    try:
+        tesla._query_async = _fake_efw_query
+        tesla.WEATHER_PROVIDER = "open-meteo"
+        tesla._openmeteo_historical = _fake_weather_hist
+        _efw_out = asyncio.run(tesla._efficiency_by_weather_compute(1, 90))
+        check("efficiency_by_weather works via Open-Meteo",
+              "Open-Meteo historical" in _efw_out
+              and "Clear" in _efw_out and "Snow" in _efw_out
+              and "Open-Meteo.com" in _efw_out,
+              _efw_out[:300])
+    finally:
+        tesla._query_async = saved_qa
+        tesla._openmeteo_historical = saved_om_hist
+        tesla.WEATHER_PROVIDER, tesla.QWEATHER_ENABLED = saved_wp, saved_qw
+
+
 def main():
     test_unit()
     test_v13_features()
+    test_openmeteo_weather()
     asyncio.run(test_tools())
     asyncio.run(test_error_paths())
     test_review_fixes()
