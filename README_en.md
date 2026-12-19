@@ -8,7 +8,39 @@ A Model Context Protocol (MCP) server providing Tesla vehicle analytics through 
 
 ---
 
-## ✨ What's New in v1.2.5 — Correctness + Performance Patch
+## ✨ What's New in v1.3.0 — Mytess-Inspired Insights & Sharing
+
+> **0 database changes**. Tool count 38 → **57**, all read-only queries. `git pull` or pull the new image to upgrade — no migration or downtime.
+
+### 🆕 19 new tools
+
+- **Insights & Health**: `tesla_annual_review` annual wrap-up, `tesla_period_insights` this week/month vs previous period, `tesla_on_this_day` memories from past years, `tesla_driving_heatmap` driving calendar heatmap, `tesla_sleep_quality` sleep quality score, `tesla_alerts` proactive alerts, `tesla_parking_status` parking status, `tesla_fleet_overview` multi-car comparison, `tesla_records_book` hall of fame records
+- **Charging Deep Dive**: `tesla_charging_curve` power curve with DC comparison, `tesla_charging_habits` charging habit score, `tesla_charging_stability` AC stability, `tesla_charging_cost_report` cost report (flat/TOU/per-location tariffs), `tesla_real_range` real range by temperature band
+- **Trips & Footprint**: `tesla_drive_detail` single-drive deep dive, `tesla_route_compare` repeated-route comparison, `tesla_trip_stitch` multi-leg trip stitching, `tesla_city_footprint` cities/provinces/countries visited
+- **Share Cards**: `generate_share_card` renders drive/annual/monthly/charge/city/records cards as Markdown or SVG (optional hide endpoint)
+
+### 🚗 Multi-car support
+
+- All 19 new tools accept an optional `car_id` parameter; `tesla_fleet_overview` intentionally aggregates every car in the `cars` table with period/lifetime rankings
+- `TESLA_CAR_PARAMS` configures per-car battery capacity and range; energy metrics use each car's own config
+- `tesla_drives` / `tesla_charges` output now includes `#drive_id` / `#session_id` for detail tools; every new SQL query filters by `car_id` or by that car's session IDs
+
+### 🔧 Fixes & upgrades
+
+- Fixed `calculate_eco_savings_vs_icev` not forwarding `icev_mpg` / `gas_price` / `electricity_price` to the compute function and cache key
+- Fixed NULL-range drives diluting energy averages, unconfigured cars emitting `0` instead of `null`, `tesla_alerts` missing charges stuck >48h, `tesla_parking_status` reporting normal parked cars as `stale`, `tesla_city_footprint` totals truncated by `limit`, and empty-month share cards scoring 100/100
+- Base environment upgrade: Python ≥3.11, Docker base image `python:3.13-slim` with pip upgrade, dependency floors raised to `fastmcp>=4.2.10`, `httpx>=0.29.0`, `psycopg2-binary>=2.9.13`, `cryptography>=51.0.1`, GitHub Actions upgraded to latest major versions
+- New `TESLA_LIMIT_*` row caps and `TESLA_ALERT_*` / `TESLA_SLEEP_GOOD_RATIO` thresholds (see config example below)
+
+### 🔄 Deploy
+
+```bash
+docker pull ghcr.io/6547709/teslamate-mcp:1.3.0   # or :latest
+```
+
+---
+
+## v1.2.5 — Correctness + Performance Patch (previous release)
 
 > **0 database changes**. Fixes **7 HIGH-severity bugs** (data errors, unit mistakes, DST drift, cancellation deadlock), ships **6 performance optimizations** (async, parallel, cache, client reuse, debounced writes), and **5 consistency cleanups**. All changes are read-only SELECT text optimizations or Python logic improvements — **`git pull` to upgrade, no migration or downtime**. New `test_bugfixes.py` covers 19 groups / 36+ assertions, all passing.
 

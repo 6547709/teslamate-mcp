@@ -8,6 +8,38 @@
 
 ---
 
+## ✨ v1.3.0 更新内容 — 受 Mytess 启发的 19 个新工具
+
+> **0 项数据库改动**。工具数 38 → **57**，全部为只读查询，可直接 `git pull` 或拉取新镜像升级。
+
+### 🆕 新增 19 个工具
+
+- **洞察与健康**：`tesla_annual_review` 年度回顾、`tesla_period_insights` 本周/本月对比洞察、`tesla_on_this_day` 那年今日、`tesla_driving_heatmap` 驾驶日历热力图、`tesla_sleep_quality` 睡眠质量评分、`tesla_alerts` 主动告警、`tesla_parking_status` 停车状态、`tesla_fleet_overview` 多车对比、`tesla_records_book` 名人堂纪录
+- **充电深度**：`tesla_charging_curve` 充电功率曲线与快充对比、`tesla_charging_habits` 充电习惯评分、`tesla_charging_stability` 交流充电稳定性、`tesla_charging_cost_report` 充电费用报告（统一/峰谷/按地点费率）、`tesla_real_range` 分温度真实续航
+- **行程与足迹**：`tesla_drive_detail` 单次行程深度分析、`tesla_route_compare` 相同路线对比、`tesla_trip_stitch` 连续行程拼接、`tesla_city_footprint` 城市足迹
+- **分享卡片**：`generate_share_card` 生成行程/年度/月度/充电/城市/名人堂分享卡（Markdown 或 SVG，可隐藏终点）
+
+### 🚗 多车环境支持
+
+- 19 个新工具全部支持可选 `car_id` 参数；`tesla_fleet_overview` 按设计汇总 `cars` 表全部车辆并提供周期/终身排行
+- `TESLA_CAR_PARAMS` 可为每辆车配置独立电池容量与续航，能耗按对应车辆参数计算
+- `tesla_drives` / `tesla_charges` 输出新增 `#drive_id` / `#session_id`，便于配合详情工具；所有新增 SQL 均按 `car_id` 或该车会话 ID 过滤
+
+### 🔧 修复与升级
+
+- 修复 `calculate_eco_savings_vs_icev` 未传递 `icev_mpg` / `gas_price` / `electricity_price` 到计算函数与缓存键的问题
+- 修复缺失续航行程拉低能耗均值、未配置车辆输出 `0` 而非 `null`、`tesla_alerts` 无法发现超过 48h 未结束充电、`tesla_parking_status` 将正常停放误报 `stale`、`tesla_city_footprint` 总数被 limit 截断、空月份分享卡误评 100 分
+- 基础环境升级：Python ≥3.11，Docker 基础镜像 `python:3.13-slim` 并升级 pip，依赖升级至 `fastmcp>=4.2.10`、`httpx>=0.29.0`、`psycopg2-binary>=2.9.13`、`cryptography>=51.0.1`，GitHub Actions 升级至最新主版本
+- 新增 `TESLA_LIMIT_*` 行上限与 `TESLA_ALERT_*` / `TESLA_SLEEP_GOOD_RATIO` 阈值环境变量（见下方配置示例）
+
+### 🔄 部署
+
+```bash
+docker pull ghcr.io/6547709/teslamate-mcp:1.3.0   # 或 :latest
+```
+
+---
+
 ## 功能特性
 
 **57 个工具**，分为十一大类 — 多车辆支持，所有工具都支持可选的 `car_id` 参数
