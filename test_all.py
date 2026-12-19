@@ -105,6 +105,13 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
             "start_battery_level": 10, "end_battery_level": 70,
             "charge_energy_added": 40.0, "cost": 50.0, "location": "Supercharger",
         }]
+    if "/* v13:real_range_drives */" in s:
+        return [
+            {"distance": 100.0, "start_ideal_range_km": 500.0,
+             "end_ideal_range_km": 370.0, "outside_temp_avg": 20.0},
+            {"distance": 100.0, "start_ideal_range_km": 500.0,
+             "end_ideal_range_km": 370.0, "outside_temp_avg": 18.0},
+        ]
     # ---- monthly_summary (CTE joining drives + charging + vampire) ---------
     # Must be matched BEFORE the generic "lead(ts)" and "from drives" checks
     # because the joined SQL contains both patterns.
@@ -1235,6 +1242,40 @@ def test_v13_features():
           str(_cv.get("comparison")))
     _chg = asyncio.run(tesla.tesla_charges(days=30))
     check("v1.3 tesla_charges displays session id", "#1" in _chg, _chg[:120])
+
+    # ---- Task 6: tesla_real_range ----
+    _cfg = {"kwh": 75.0, "range_km": 525.0, "kwh_per_km": 0.15}
+    _rr_rows = [
+        {"distance": 100.0, "start_ideal_range_km": 500.0,
+         "end_ideal_range_km": 380.0, "outside_temp_avg": 20.0},
+        {"distance": 100.0, "start_ideal_range_km": 500.0,
+         "end_ideal_range_km": 380.0, "outside_temp_avg": 22.0},
+    ]
+    _rr = tesla._calc_real_range(_rr_rows, _cfg)
+    check("v1.3 real_range estimates full range and achievement",
+          _rr["avg_wh_per_km"] == 180.0
+          and _rr["estimated_full_range_km"] == 416.7
+          and _rr["achievement_rate_pct"] == 79.4,
+          str({k: _rr.get(k) for k in ("avg_wh_per_km", "estimated_full_range_km", "achievement_rate_pct")}))
+    _rr_ex = tesla._calc_real_range(
+        _rr_rows + [{"distance": 10.0, "start_ideal_range_km": None,
+                     "end_ideal_range_km": 100.0, "outside_temp_avg": 10.0}], _cfg)
+    check("v1.3 real_range excludes NULL-range drives",
+          _rr_ex["excluded_drives"] == 1 and _rr_ex["avg_wh_per_km"] == 180.0)
+    _rr_zero = tesla._calc_real_range(
+        _rr_rows, {"kwh": 0.0, "range_km": 1.0, "kwh_per_km": 0.0})
+    check("v1.3 real_range zero car config -> None range, no crash",
+          _rr_zero["estimated_full_range_km"] is None
+          and _rr_zero["achievement_rate_pct"] is None)
+    _rr_empty = tesla._calc_real_range([], _cfg)
+    check("v1.3 real_range empty -> insufficient_data",
+          _rr_empty["insufficient_data"] is True and _rr_empty["avg_wh_per_km"] is None)
+    check("v1.3 real_range days=0 -> error",
+          asyncio.run(tesla.tesla_real_range(days=0)).startswith("❌"))
+    _rr_tool = _json.loads(asyncio.run(tesla.tesla_real_range(days=30)))
+    check("v1.3 real_range tool returns JSON metrics",
+          _rr_tool["sample_trips"] == 2 and "by_temperature" in _rr_tool
+          and "insufficient_data" in _rr_tool)
 
 
 def main():

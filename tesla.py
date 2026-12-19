@@ -7251,6 +7251,125 @@ async def _charging_curve_compute(effective_car_id: int, charge_id: int | None,
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 
+def _calc_real_range(rows: list[dict], car_cfg: dict) -> dict:
+    """Estimate real-world full-charge range from recent drive consumption."""
+    kwh_per_km = float(car_cfg.get("kwh_per_km") or 0.0)
+    kwh_cap = float(car_cfg.get("kwh") or 0.0)
+    rated = float(car_cfg.get("range_km") or 0.0)
+
+    bucket_labels = ["<0C", "0-10C", "10-20C", "20-30C", ">30C", "unknown"]
+    buckets = {b: {"trips": 0, "km": 0.0, "kwh": 0.0} for b in bucket_labels}
+
+    def _bucket(temp):
+        if temp is None:
+            return "unknown"
+        if temp < 0:
+            return "<0C"
+        if temp < 10:
+            return "0-10C"
+        if temp < 20:
+            return "10-20C"
+        if temp <= 30:
+            return "20-30C"
+        return ">30C"
+
+    valid = 0
+    excluded = 0
+    total_km = 0.0
+    total_kwh = 0.0
+    for r in rows or []:
+        dist = float(r.get("distance") or 0)
+        if dist <= 0:
+            continue
+        kwh = _drive_kwh(r, kwh_per_km)
+        if kwh is None:
+            excluded += 1
+            continue
+        valid += 1
+        total_km += dist
+        total_kwh += kwh
+        b = buckets[_bucket(r.get("outside_temp_avg"))]
+        b["trips"] += 1
+        b["km"] += dist
+        b["kwh"] += kwh
+
+    avg_wh = round(total_kwh * 1000.0 / total_km, 1) if total_km > 0 and total_kwh > 0 else None
+    estimated = round(kwh_cap * 1000.0 / avg_wh, 1) if (avg_wh and kwh_cap > 0) else None
+    achievement = round(estimated / rated * 100.0, 1) if (estimated and rated > 0) else None
+
+    by_temperature = {}
+    for label, b in buckets.items():
+        b_avg = round(b["kwh"] * 1000.0 / b["km"], 1) if b["km"] > 0 and b["kwh"] > 0 else None
+        b_est = round(kwh_cap * 1000.0 / b_avg, 1) if (b_avg and kwh_cap > 0) else None
+        by_temperature[label] = {
+            "trips": b["trips"],
+            "km": round(b["km"], 1),
+            "avg_wh_per_km": b_avg,
+            "estimated_range_km": b_est,
+        }
+
+    return {
+        "sample_trips": valid,
+        "sample_km": round(total_km, 1),
+        "excluded_drives": excluded,
+        "avg_wh_per_km": avg_wh,
+        "rated_range_km": rated if rated > 0 else None,
+        "estimated_full_range_km": estimated,
+        "achievement_rate_pct": achievement,
+        "by_temperature": by_temperature,
+        "insufficient_data": valid == 0 or total_km < 20.0,
+    }
+
+
+@mcp.tool()
+async def tesla_real_range(days: int = 30, car_id: int | None = None) -> str:
+    """Real-world range estimate and achievement rate vs rated range.
+
+    Uses recent drives' energy consumption (estimated from ideal-range delta)
+    and car config to estimate full-charge range, broken down by temperature.
+
+    Args:
+        days: Look-back window in days (default: 30)
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info(f"[TOOL] tesla_real_range called: days={days}")
+    effective_car_id = _effective_car_id(car_id)
+    try:
+        days = _validate_days(days)
+    except ValueError as e:
+        return f"❌ {e}"
+    return await _cached_result(
+        _vkey("real_range", effective_car_id, days),
+        ttl=600,
+        fn=lambda: _real_range_compute(effective_car_id, days),
+    )
+
+
+async def _real_range_compute(effective_car_id: int, days: int | None) -> str:
+    cutoff = _cutoff_from_days(days).isoformat()
+    end = _utcnow().isoformat()
+    rows = await _query_async(
+        f"""
+        /* v13:real_range_drives */
+        SELECT d.distance, d.start_ideal_range_km, d.end_ideal_range_km,
+               d.outside_temp_avg
+        FROM drives d
+        WHERE d.car_id = %s AND d.end_date IS NOT NULL
+          AND d.start_date >= %s AND d.start_date < %s
+        ORDER BY d.start_date DESC
+        {_limit_sql(LIMIT_DRIVES)}
+        """,
+        (effective_car_id, cutoff, end),
+    )
+    stats = _calc_real_range(rows, _get_car_config(effective_car_id))
+    result = {
+        "period_days": days,
+        **stats,
+        "note": "能耗基于理想续航差值估算，非充电桩实测；样本不足时请扩大 days。",
+    }
+    return json.dumps(result, ensure_ascii=False, indent=2)
+
+
 # -- Entry point ---------------------------------------------------------------
 
 if __name__ == "__main__":
