@@ -9,6 +9,36 @@
 
 All notable changes are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### 新功能 / New features
+
+**0 项数据库改动**，工具数 58 → **67**。
+
+#### 中文
+
+- `tesla_trip_feasibility`：预测到达电量并建议出发电量，综合个人能耗、天气、海拔和高德真实路线（可选）。
+- `tesla_energy_breakdown`：解释一次行程为什么比平时多用或少用电。
+- `tesla_charger_ranking`：快充站红黑榜。
+- `tesla_update_impact`：车机升级前后的同温度能耗对比。
+- `generate_sale_report`：卖车用的车况报告，不含 VIN 和地址。
+- `tesla_achievement_wall`：36 个终身成就。
+- `generate_track_poster`：年度轨迹海报（PNG），自动隐去最常去的两个地点周边。
+- `get_car_diary_material`、`generate_car_trivia`：爱车日记和问答游戏。
+- 6 个 MCP 提示模板，以及热力图、充电曲线、成就墙、充电站红黑榜的对话内图表（MCP Apps）。
+
+#### English
+
+- `tesla_trip_feasibility`: arrival battery prediction and departure charge advice from personal consumption, weather, elevation and optional AMAP routing.
+- `tesla_energy_breakdown`: why a drive used more or less than usual.
+- `tesla_charger_ranking`: fast-charger red/black list.
+- `tesla_update_impact`: consumption before and after software updates at matching temperatures.
+- `generate_sale_report`: condition report for selling the car, without VIN or addresses.
+- `tesla_achievement_wall`: 36 lifetime badges.
+- `generate_track_poster`: PNG poster of a year's tracks, hiding the area around the two most visited places.
+- `get_car_diary_material` and `generate_car_trivia`: car diary and quiz.
+- 6 MCP prompt templates, plus in-chat charts (MCP Apps) for the heatmap, charging curve, achievement wall and charger ranking.
+
 ## [1.5.0] - 2026-12-19
 
 ### 中文

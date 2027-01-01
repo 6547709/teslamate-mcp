@@ -56,6 +56,17 @@ Read tools (TeslaMate):
   tesla_software_updates  -- Firmware version history
   tesla_data_quality      -- Read-only data quality audit (unclosed records, gaps)
 
+  # Trip decisions & fun (v1.6)
+  tesla_trip_feasibility  -- Can I make it: arrival battery and departure charge
+  tesla_energy_breakdown  -- Why a drive used more or less than usual
+  tesla_charger_ranking   -- Fast-charger red/black list
+  tesla_update_impact     -- Consumption before/after software updates
+  generate_sale_report    -- Condition report for selling the car
+  tesla_achievement_wall  -- 36 lifetime badges with progress
+  generate_track_poster   -- PNG poster of a year's tracks
+  get_car_diary_material  -- Material for a diary written by the car
+  generate_car_trivia     -- Quiz from real driving data
+
 Environment variables:
   # TeslaMate Postgres
   TESLAMATE_DB_HOST     -- Postgres host (e.g. localhost, 192.168.1.50)
@@ -105,7 +116,11 @@ import hashlib
 import logging
 import math
 import os
+import random
+import struct
 import sys
+import zlib
+from array import array
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -201,6 +216,10 @@ import psycopg2.extensions
 import psycopg2.pool
 import httpx
 from fastmcp import FastMCP
+from fastmcp.apps import UI_MIME_TYPE, AppConfig
+from fastmcp.tools.base import ToolResult
+from fastmcp.utilities.types import Image
+from mcp.types import TextContent
 
 # -- Register Decimal→float adapter globally so psycopg2 returns float directly --
 _DEC2FLOAT = psycopg2.extensions.new_type(
@@ -460,6 +479,7 @@ GEOCODE_CACHE_MAX_ENTRIES = int(os.environ.get("TESLA_GEOCODE_CACHE_MAX", "1000"
 AMAP_API_KEY = os.environ.get("AMAP_API_KEY", "").strip()
 AMAP_GEOCODE_ENABLED = bool(AMAP_API_KEY)
 AMAP_GEOCODE_URL = "https://restapi.amap.com/v3/geocode/geo"
+AMAP_DRIVING_URL = "https://restapi.amap.com/v3/direction/driving"
 AMAP_TIMEOUT = float(os.environ.get("TESLA_AMAP_TIMEOUT", "8"))
 
 # -- QWeather (和风天气) integration (v1.2.1) ---------------------------------
@@ -492,6 +512,7 @@ QWEATHER_TIMEOUT = float(os.environ.get("TESLA_QWEATHER_TIMEOUT", "8"))
 # Current weather + ERA5 historical archive (1940-present) both need no key.
 OPEN_METEO_API_URL = "https://api.open-meteo.com/v1/forecast"
 OPEN_METEO_ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
+OPEN_METEO_ELEVATION_URL = "https://api.open-meteo.com/v1/elevation"
 OPEN_METEO_TIMEOUT = float(os.environ.get("TESLA_OPEN_METEO_TIMEOUT", "8"))
 OPEN_METEO_WIND_KMH = 39.0  # Beaufort force 6; classify clear/cloudy as wind above this
 WEATHER_PROVIDER = os.environ.get("WEATHER_PROVIDER", "auto").strip().lower()
@@ -680,6 +701,9 @@ LIMIT_SLEEP_STATES       = int(os.environ.get("TESLA_LIMIT_SLEEP_STATES", "2000"
 LIMIT_CHARGING_STABILITY_ROWS = int(os.environ.get("TESLA_LIMIT_CHARGING_STABILITY_ROWS", "5000"))
 LIMIT_ROUTE_DRIVES       = int(os.environ.get("TESLA_LIMIT_ROUTE_DRIVES", "1000"))
 LIMIT_TRIP_STITCH        = int(os.environ.get("TESLA_LIMIT_TRIP_STITCH", "1000"))
+LIMIT_LIFE_DRIVES        = int(os.environ.get("TESLA_LIMIT_LIFE_DRIVES", "50000"))
+LIMIT_ENERGY_SAMPLES     = int(os.environ.get("TESLA_LIMIT_ENERGY_SAMPLES", "10000"))
+LIMIT_POSTER_POINTS      = int(os.environ.get("TESLA_LIMIT_POSTER_POINTS", "200000"))
 ALERT_LOW_BATTERY_PCT    = int(os.environ.get("TESLA_ALERT_LOW_BATTERY_PCT", "15"))
 ALERT_VAMPIRE_PCT        = float(os.environ.get("TESLA_ALERT_VAMPIRE_PCT", "5"))
 ALERT_CHARGE_STUCK_HOURS = float(os.environ.get("TESLA_ALERT_CHARGE_STUCK_HOURS", "24"))
@@ -690,11 +714,137 @@ mcp = FastMCP(
     name="teslamate-mcp",
     version=VERSION,
     instructions=(
-        "TeslaMate MCP server providing 58 read-only analytics tools over "
+        "TeslaMate MCP server providing 67 read-only analytics tools over "
         "your TeslaMate PostgreSQL data. Call tesla_version() for build info."
     ),
     website_url="https://github.com/6547709/teslamate-mcp",
 )
+
+# -- v1.6 In-chat charts (MCP Apps) ---------------------------------------------
+# One self-contained page renders every tool that declares `app=_VIEWER_APP`.
+# It speaks the MCP Apps postMessage protocol directly (spec 2026-01-26), loads
+# nothing from the network, and reads the same JSON text the model receives, so
+# clients without MCP Apps support see exactly the old output.
+_VIEWER_URI = "ui://teslamate/viewer.html"
+_VIEWER_APP = AppConfig(resource_uri=_VIEWER_URI)
+_VIEWER_HTML = r"""<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>TeslaMate</title>
+<style>
+:root{color-scheme:light;--bg:#fff;--ink:#191919;--ink2:#666;--line:#e4e4e4;--empty:#efefef;--s1:#257de0;
+--l1:#b6d5f8;--l2:#6aabf1;--l3:#2370cd;--l4:#0e3d7e;--good:#0aac23;--bad:#dc3c3d}
+:root[data-theme=dark]{color-scheme:dark;--bg:#191919;--ink:#efefef;--ink2:#9c9c9c;--line:#383838;--empty:#2b2b2b;--s1:#338ced;
+--l1:#0e3d7e;--l2:#1b64be;--l3:#519ced;--l4:#b6d5f8}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font:14px/1.5 system-ui,sans-serif}
+h1{font-size:16px;margin:0 0 4px}p{margin:0 0 12px;color:var(--ink2)}svg{display:block;width:100%;height:auto}
+svg text{fill:var(--ink2);font-size:11px}.scroll{overflow-x:auto}.scroll svg{min-width:640px}
+#tip{position:fixed;pointer-events:none;display:none;background:var(--ink);color:var(--bg);padding:4px 8px;border-radius:4px;font-size:12px;white-space:pre}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}.chips button{font:inherit;font-size:12px;padding:3px 10px;border:1px solid var(--line);
+border-radius:99px;background:none;color:var(--ink);cursor:pointer}.chips button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:8px}.card{border:1px solid var(--line);border-radius:8px;padding:10px}
+.card b{display:block}.card small{color:var(--ink2);display:block}.card.locked b{color:var(--ink2)}
+.bar{height:4px;border-radius:2px;background:var(--empty);margin-top:8px}.bar i{display:block;height:100%;border-radius:2px;background:var(--s1)}
+table{border-collapse:collapse;width:100%;font-size:13px}th,td{text-align:right;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--ink2);font-weight:500}th:first-child,td:first-child{text-align:left;white-space:normal}details{margin-top:12px;color:var(--ink2)}
+</style></head><body><main id="root"><p>正在加载…</p></main><div id="tip"></div>
+<script>
+(function(){
+"use strict";
+var root=document.getElementById("root"),tip=document.getElementById("tip"),NS="http://www.w3.org/2000/svg";
+function el(t,a,kids){var s=/^(svg|rect|path|line|circle|text|g)$/.test(t),e=s?document.createElementNS(NS,t):document.createElement(t);
+ for(var k in a||{}){if(k==="text")e.textContent=a[k];else e.setAttribute(k,a[k]);}
+ (kids||[]).forEach(function(c){e.appendChild(c)});return e}
+function hover(e,text){e.addEventListener("pointermove",function(v){tip.textContent=text;tip.style.display="block";
+  tip.style.left=Math.max(4,Math.min(v.clientX+12,innerWidth-tip.offsetWidth-4))+"px";tip.style.top=Math.max(4,v.clientY-tip.offsetHeight-8)+"px"});
+ e.addEventListener("pointerleave",function(){tip.style.display="none"})}
+function head(t,s){root.replaceChildren(el("h1",{text:t}),el("p",{text:s||""}))}
+function table(cols,rows){return el("div",{"class":"scroll"},[el("table",{},[el("thead",{},[el("tr",{},cols.map(function(c){return el("th",{text:c})}))]),
+ el("tbody",{},rows.map(function(r){return el("tr",{},r.map(function(v){return el("td",{text:v==null?"–":String(v)})}))}))])])}
+function more(label,node){root.appendChild(el("details",{},[el("summary",{text:label}),node]))}
+
+function heatmap(d){
+ var names={distance:"里程",trips:"次数",energy:"用电",duration:"时长"},glyphs="·▁▃▅▇",fills=["--empty","--l1","--l2","--l3","--l4"];
+ head(d.year+" 年出行热力图（"+names[d.metric]+"）","出行 "+d.active_days+" 天，合计 "+d.total_value+" "+d.unit+"，最长连续 "+d.longest_streak.days+" 天");
+ var svg=el("svg",{viewBox:"0 0 "+(d.grid_lines.length*14+34)+" 122",role:"img","aria-label":"每日出行热力图"});
+ var first=new Date(Date.UTC(d.year,0,1)),cur=new Date(first);cur.setUTCDate(1-(first.getUTCDay()+6)%7);var month=-1;
+ ["一","三","五","日"].forEach(function(n,i){svg.appendChild(el("text",{x:4,y:28+i*28,text:n}))});
+ d.grid_lines.forEach(function(w,x){for(var y=0;y<7;y++){var lv=glyphs.indexOf(w[y]);
+  if(lv>=0){var day=cur.toISOString().slice(0,10),c=el("rect",{x:28+x*14,y:18+y*14,width:12,height:12,rx:2,style:"fill:var("+fills[lv]+")"});
+   hover(c,day+(lv?"  强度 "+lv+"/4":"  没有出行")+(day===d.best_day.date?"\n全年最高 "+d.best_day.value+" "+d.unit:""));svg.appendChild(c);
+   if(cur.getUTCMonth()!==month&&cur.getUTCDate()<=7){month=cur.getUTCMonth();svg.appendChild(el("text",{x:28+x*14,y:11,text:(month+1)+"月"}))}}
+  cur.setUTCDate(cur.getUTCDate()+1)}});
+ root.appendChild(el("div",{"class":"scroll"},[svg]));
+ more("按月查看",table(["月份",d.unit],d.monthly.map(function(m){return[m.month+" 月",m.value]})))}
+
+function curve(d){
+ var pts=(d.curve||[]).filter(function(p){return p.power_kw!=null}),c=d.charge||{};
+ head("充电曲线"+(c.location?"："+c.location:""),"峰值 "+(d.peak_power_kw==null?"–":d.peak_power_kw)+" kW，平均 "+(d.avg_power_kw==null?"–":d.avg_power_kw)+" kW");
+ if(pts.length<2){root.appendChild(el("p",{text:d.note||"采样点太少，无法画出曲线。"}));return}
+ var W=640,H=260,L=40,R=20,T=12,B=32,max=Math.max.apply(null,pts.map(function(p){return p.power_kw})),mag=Math.pow(10,Math.floor(Math.log10(max||1))),
+  step=[1,2,5,10].map(function(k){return k*mag/2}).filter(function(s){return max/s<=5})[0]||mag*5,top=Math.ceil(max/step)*step||1;
+ function X(s){return L+(W-L-R)*s/100}function Y(p){return T+(H-T-B)*(1-p/top)}
+ var svg=el("svg",{viewBox:"0 0 "+W+" "+H,role:"img","aria-label":"不同电量下的充电功率"});
+ for(var v=0;v<=top+1e-9;v+=step){svg.appendChild(el("line",{x1:L,x2:W-R,y1:Y(v),y2:Y(v),style:"stroke:var(--line)"}));svg.appendChild(el("text",{x:L-6,y:Y(v)+4,"text-anchor":"end",text:+v.toFixed(1)}))}
+ [0,20,40,60,80,100].forEach(function(s){svg.appendChild(el("text",{x:X(s),y:H-12,"text-anchor":"middle",text:s+"%"}))});
+ svg.appendChild(el("path",{d:pts.map(function(p,i){return(i?"L":"M")+X(p.soc)+" "+Y(p.power_kw)}).join(""),style:"fill:none;stroke:var(--s1);stroke-width:2;stroke-linejoin:round"}));
+ var cross=el("line",{y1:T,y2:H-B,x1:0,x2:0,style:"stroke:var(--ink2);visibility:hidden"}),dot=el("circle",{r:4,cx:0,cy:0,style:"fill:var(--s1);stroke:var(--bg);stroke-width:2;visibility:hidden"});
+ svg.appendChild(cross);svg.appendChild(dot);
+ pts.forEach(function(p,i){var a=i?(X(pts[i-1].soc)+X(p.soc))/2:L,b=i<pts.length-1?(X(pts[i+1].soc)+X(p.soc))/2:W-R,
+  z=el("rect",{x:a,y:T,width:Math.max(0,b-a),height:H-T-B,style:"fill:transparent"});
+  hover(z,"电量 "+p.soc+"%\n"+p.power_kw+" kW");
+  z.addEventListener("pointerenter",function(){cross.setAttribute("x1",X(p.soc));cross.setAttribute("x2",X(p.soc));dot.setAttribute("cx",X(p.soc));dot.setAttribute("cy",Y(p.power_kw));cross.style.visibility=dot.style.visibility="visible"});
+  z.addEventListener("pointerleave",function(){cross.style.visibility=dot.style.visibility="hidden"});svg.appendChild(z)});
+ root.appendChild(svg);root.appendChild(el("p",{text:"横轴为电量，纵轴为功率（kW）"}));
+ more("查看数据",table(["电量 %","功率 kW","时间 分钟"],pts.map(function(p){return[p.soc,p.power_kw,p.time_min]})))}
+
+function achievements(d){
+ head("成就墙",d.summary);var rare={common:"普通",rare:"稀有",epic:"史诗",legendary:"传说"},pick="全部";
+ var chips=el("div",{"class":"chips"}),grid=el("div",{"class":"grid"}),cats=["全部"];
+ d.achievements.forEach(function(a){if(cats.indexOf(a.category)<0)cats.push(a.category)});
+ function draw(){grid.replaceChildren.apply(grid,d.achievements.filter(function(a){return pick==="全部"||a.category===pick}).map(function(a){
+   var k=[el("b",{text:(a.unlocked?"🏅 ":"🔒 ")+a.title}),el("small",{text:a.description}),
+    el("small",{text:rare[a.rarity]+(a.unlocked?" · "+a.unlocked_on:a.current==null?" · 暂无数据":" · 当前 "+a.current+" "+a.unit)})];
+   if(!a.unlocked){var i=el("i");i.style.width=a.progress_pct+"%";k.push(el("div",{"class":"bar"},[i]))}
+   return el("div",{"class":"card"+(a.unlocked?"":" locked")},k)}));
+  Array.prototype.forEach.call(chips.children,function(b){b.setAttribute("aria-pressed",b.textContent===pick)})}
+ if(cats.length>2)cats.forEach(function(c){var b=el("button",{type:"button",text:c});b.addEventListener("click",function(){pick=c;draw()});chips.appendChild(b)});
+ root.appendChild(chips);root.appendChild(grid);draw()}
+
+function chargers(d){
+ head("充电站红黑榜",d.summary);
+ var t=table(["地点","评分","速度","峰值 kW","每度电","偏慢","次数"],d.ranking.map(function(r){
+  return[r.place,(r.tag==="红榜"?"👍 ":r.tag==="黑榜"?"👎 ":"")+r.score,r.speed_vs_usual_pct+"%",r.peak_kw,r.price_per_kwh,r.slow_sessions,r.sessions]}));
+ root.appendChild(t);(d.notes||[]).forEach(function(n){root.appendChild(el("p",{text:n}))})}
+
+function show(result){
+ var text=((result&&result.content)||[]).filter(function(c){return c.type==="text"}).map(function(c){return c.text}).join("\n"),d=null;
+ try{d=JSON.parse(text)}catch(e){}
+ try{
+  if(d&&d.view==="achievements")achievements(d);else if(d&&d.view==="chargers")chargers(d);
+  else if(d&&d.grid_lines)heatmap(d);else if(d&&d.curve)curve(d);
+  else root.replaceChildren(el("p",{text:(d&&(d.note||d.summary))||text||"没有数据"}));
+ }catch(e){root.replaceChildren(el("p",{text:"图表无法显示，请查看文字结果。"}))}
+}
+function theme(c){var t=c&&c.theme;if(t==="dark"||t==="light")document.documentElement.setAttribute("data-theme",t)}
+function send(m){m.jsonrpc="2.0";parent.postMessage(m,"*")}
+if(matchMedia("(prefers-color-scheme: dark)").matches)theme({theme:"dark"});
+addEventListener("message",function(ev){
+ if(ev.source!==parent)return;var m=ev.data;if(!m||m.jsonrpc!=="2.0")return;
+ if(m.id===1&&!m.method){if(m.result){theme(m.result.hostContext);send({method:"ui/notifications/initialized",params:{}});size()}}
+ else if(m.method==="ui/notifications/tool-result")show(m.params);
+ else if(m.method==="ui/notifications/host-context-changed")theme(m.params);
+ else if(m.method==="ui/notifications/tool-cancelled")root.replaceChildren(el("p",{text:"查询已取消。"}));
+ else if(m.id!=null&&(m.method==="ping"||m.method==="ui/resource-teardown"))send({id:m.id,result:{}})});
+var last=0;function size(){var h=Math.ceil(document.body.getBoundingClientRect().height);if(h!==last){last=h;send({method:"ui/notifications/size-changed",params:{width:innerWidth,height:h}})}}
+new ResizeObserver(size).observe(document.body);
+send({id:1,method:"ui/initialize",params:{protocolVersion:"2026-01-26",appInfo:{name:"teslamate-mcp",version:"1"},appCapabilities:{availableDisplayModes:["inline"]}}});
+})();
+</script></body></html>"""
+
+
+@mcp.resource(_VIEWER_URI, name="teslamate_viewer", mime_type=UI_MIME_TYPE)
+def _viewer_resource() -> str:
+    return _VIEWER_HTML
+
 
 # -- Timezone helpers ----------------------------------------------------------
 
@@ -7157,7 +7307,7 @@ def _heatmap_level(value: float, thresholds: tuple[float, ...]) -> int:
     return min(4, 1 + sum(1 for t in thresholds if value > t))
 
 
-@mcp.tool()
+@mcp.tool(app=_VIEWER_APP)
 async def tesla_driving_heatmap(
     year: int | None = None,
     metric: str = "distance",
@@ -7421,7 +7571,7 @@ def _analyze_charging_curve(rows: list[dict], meta: dict) -> dict:
     }
 
 
-@mcp.tool()
+@mcp.tool(app=_VIEWER_APP)
 async def tesla_charging_curve(
     charge_id: int | None = None,
     compare_count: int = 0,
@@ -11450,6 +11600,1788 @@ async def generate_share_card(
     if format == "markdown":
         return _render_share_markdown(card_type, data, hide_endpoint)
     return _render_share_svg(card_type, data, hide_endpoint)
+
+
+# -- v1.6 Owner Tools: shared loaders & personal energy model -------------------
+#
+# The v1.6 tools share one idea: predict consumption from the owner's OWN
+# drives. "Ratio" below always means ideal-range km consumed per km driven, so
+# range maths works even before TESLA_CAR_PARAMS is configured; kWh figures
+# additionally need the configured kwh_per_km.
+
+_VEHICLE_MASS_KG = 2000.0       # car + occupants, only used for climbing energy
+_CLIMB_EFFICIENCY = 0.9         # battery -> potential energy
+_DESCENT_RECOVERY = 0.7         # potential energy -> battery via regen
+
+
+async def _query_optional_column(sql: str, column: str, fallback: str, params: tuple) -> list[dict]:
+    """Run sql, swapping `column` for `fallback` on databases that lack it."""
+    try:
+        return await _query_async(sql, params)
+    except psycopg2.Error as exc:
+        if getattr(exc, "pgcode", None) != "42703":
+            raise
+        return await _query_async(sql.replace(column, fallback), params)
+
+
+async def _life_drives(car_id: int, start: datetime | None = None,
+                       end: datetime | None = None) -> list[dict]:
+    """Completed drives, oldest first, with arrival battery/elevation/address."""
+    rows = await _query_optional_column(
+        f"""
+        /* v16:life_drives */
+        SELECT d.id, d.start_date, d.end_date, d.distance, d.duration_min,
+               d.start_ideal_range_km, d.end_ideal_range_km,
+               d.outside_temp_avg, d.end_address_id, d.ascent,
+               ep.battery_level AS end_battery, ep.elevation AS end_elevation,
+               COALESCE(gf.name, a.name, SPLIT_PART(a.display_name, ',', 1)) AS end_place,
+               a.city AS end_city, a.state AS end_state
+        FROM drives d
+        LEFT JOIN positions ep ON ep.id = d.end_position_id
+        LEFT JOIN addresses a ON a.id = d.end_address_id
+        LEFT JOIN geofences gf ON gf.id = d.end_geofence_id
+        WHERE d.car_id = %s AND d.end_date IS NOT NULL
+          AND d.start_date >= %s AND d.start_date < %s
+        ORDER BY d.start_date DESC
+        {_limit_sql(LIMIT_LIFE_DRIVES)}
+        """,
+        "d.ascent", "NULL::int AS ascent",
+        (car_id, (start or datetime(2000, 1, 1, tzinfo=timezone.utc)).isoformat(),
+         (end or _utcnow()).isoformat()),
+    )
+    return rows[::-1]
+
+
+async def _life_charges(car_id: int, start: datetime | None = None,
+                        end: datetime | None = None) -> list[dict]:
+    """Completed charging sessions, oldest first."""
+    return await _query_async(
+        """
+        /* v16:life_charges */
+        SELECT cp.id, cp.start_date, cp.end_date, cp.duration_min,
+               cp.start_battery_level, cp.end_battery_level,
+               cp.charge_energy_added, cp.cost, cp.address_id,
+               COALESCE(gf.name, a.name, SPLIT_PART(a.display_name, ',', 1)) AS place
+        FROM charging_processes cp
+        LEFT JOIN geofences gf ON gf.id = cp.geofence_id
+        LEFT JOIN addresses a ON a.id = cp.address_id
+        WHERE cp.car_id = %s AND cp.end_date IS NOT NULL
+          AND cp.start_date >= %s AND cp.start_date < %s
+        ORDER BY cp.start_date ASC
+        """,
+        (car_id, (start or datetime(2000, 1, 1, tzinfo=timezone.utc)).isoformat(),
+         (end or _utcnow()).isoformat()),
+    )
+
+
+def _local(raw) -> datetime | None:
+    """DB timestamp -> aware datetime in USER_TZ."""
+    dt = _coerce_dt(raw)
+    return dt.astimezone(USER_TZ) if dt else None
+
+
+def _lift_kwh(dh_m: float) -> float:
+    """Battery energy for a net elevation change (negative when descending)."""
+    kwh = _VEHICLE_MASS_KG * 9.81 * dh_m / 3.6e6
+    return kwh / _CLIMB_EFFICIENCY if dh_m > 0 else kwh * _DESCENT_RECOVERY
+
+
+async def _energy_sample_rows(car_id: int, start: datetime, end: datetime) -> list[dict]:
+    return await _query_async(
+        f"""
+        /* v16:energy_samples */
+        SELECT d.id, d.start_date, d.distance, d.duration_min,
+               d.start_ideal_range_km, d.end_ideal_range_km, d.outside_temp_avg,
+               d.start_address_id, d.end_address_id,
+               sp.elevation AS start_elevation, ep.elevation AS end_elevation
+        FROM drives d
+        LEFT JOIN positions sp ON sp.id = d.start_position_id
+        LEFT JOIN positions ep ON ep.id = d.end_position_id
+        WHERE d.car_id = %s AND d.end_date IS NOT NULL
+          AND d.start_date >= %s AND d.start_date < %s
+          AND d.distance >= 2 AND d.duration_min > 0
+          AND d.start_ideal_range_km > d.end_ideal_range_km
+        ORDER BY d.start_date DESC
+        {_limit_sql(LIMIT_ENERGY_SAMPLES)}
+        """,
+        (car_id, start.isoformat(), end.isoformat()),
+    )
+
+
+def _prepare_energy_samples(rows: list[dict], kwh_per_km: float) -> list[dict]:
+    """Normalise drives into {km, ratio, flat, temp, speed, dh} samples.
+
+    `flat` is the ratio with the net elevation change removed, so a commute up
+    a mountain does not distort the temperature/speed model.
+    """
+    out = []
+    for r in rows:
+        km = float(r.get("distance") or 0)
+        minutes = float(r.get("duration_min") or 0)
+        start_r, end_r = r.get("start_ideal_range_km"), r.get("end_ideal_range_km")
+        if km <= 0 or minutes <= 0 or start_r is None or end_r is None:
+            continue
+        ratio = (float(start_r) - float(end_r)) / km
+        if not 0.2 <= ratio <= 4.0:
+            continue  # BMS recalibration or a broken record
+        dh = None
+        if r.get("start_elevation") is not None and r.get("end_elevation") is not None:
+            dh = float(r["end_elevation"]) - float(r["start_elevation"])
+        flat = ratio
+        if dh is not None and kwh_per_km > 0:
+            flat = max(0.1, ratio - _lift_kwh(dh) / kwh_per_km / km)
+        temp = r.get("outside_temp_avg")
+        out.append({
+            "id": r.get("id"), "start": _coerce_dt(r.get("start_date")),
+            "km": km, "ratio": ratio, "flat": flat, "dh": dh,
+            "temp": float(temp) if temp is not None else None,
+            "speed": km / (minutes / 60.0),
+            "route": (r.get("start_address_id"), r.get("end_address_id")),
+        })
+    return out
+
+
+def _predict_ratio(samples: list[dict], temp: float | None, speed: float | None) -> dict | None:
+    """Kernel-weighted consumption at a given temperature and average speed.
+
+    Starts with a narrow window around the requested conditions and widens it
+    until enough similar kilometres are found. Returns mean, spread and a
+    confidence label, or None without any samples.
+    """
+    if not samples:
+        return None
+    for widen, label in ((1.0, "high"), (2.0, "medium"), (4.0, "low"), (None, "low")):
+        weights = []
+        for s in samples:
+            w = s["km"]
+            if widen is not None:
+                if temp is not None:
+                    w *= (math.exp(-0.5 * ((s["temp"] - temp) / (4.0 * widen)) ** 2)
+                          if s["temp"] is not None else 0.1)
+                if speed is not None:
+                    w *= math.exp(-0.5 * ((s["speed"] - speed) / (10.0 * widen)) ** 2)
+            weights.append(w)
+        total = sum(weights)
+        if widen is None or total >= 150:
+            break
+    mean = sum(w * s["flat"] for w, s in zip(weights, samples)) / total
+    var = sum(w * (s["flat"] - mean) ** 2 for w, s in zip(weights, samples)) / total
+    return {"ratio": mean, "std": math.sqrt(var), "similar_km": total, "confidence": label}
+
+
+# -- v1.6 Trip feasibility ------------------------------------------------------
+
+
+def _wgs84_to_gcj02(lat: float, lon: float) -> tuple[float, float]:
+    """Inverse of gcj02_to_wgs84, accurate to a few metres."""
+    if _gcj02_out_of_china(lat, lon):
+        return lat, lon
+    back_lat, back_lon = gcj02_to_wgs84(lat, lon)
+    return 2 * lat - back_lat, 2 * lon - back_lon
+
+
+def _haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    a = (math.sin((p2 - p1) / 2) ** 2
+         + math.cos(p1) * math.cos(p2) * math.sin(math.radians(lon2 - lon1) / 2) ** 2)
+    return 6371.0 * 2 * math.asin(min(1.0, math.sqrt(a)))
+
+
+async def _resolve_destination(query: str, car_id: int) -> tuple[float, float, str] | None:
+    """Visited addresses -> geocode cache -> AMAP -> Nominatim. None if not found."""
+    like = f"%{query}%"
+    hit = await _query_one_async(
+        """
+        /* v16:resolve_destination */
+        SELECT a.latitude, a.longitude, COALESCE(a.name, a.display_name) AS label
+        FROM addresses a
+        LEFT JOIN (
+            SELECT end_address_id AS addr_id, COUNT(*) AS visits
+            FROM drives WHERE car_id = %s AND end_address_id IS NOT NULL
+            GROUP BY end_address_id
+        ) v ON v.addr_id = a.id
+        WHERE a.name ILIKE %s OR a.display_name ILIKE %s OR a.city ILIKE %s
+        ORDER BY (CASE WHEN a.name ILIKE %s THEN 0
+                       WHEN a.display_name ILIKE %s THEN 1 ELSE 2 END),
+                 COALESCE(v.visits, 0) DESC, a.id DESC
+        LIMIT 1
+        """,
+        (car_id, like, like, like, like, like),
+    )
+    if hit and hit.get("latitude") is not None and hit.get("longitude") is not None:
+        label = str(hit.get("label") or query).split(",")[0].strip()
+        return float(hit["latitude"]), float(hit["longitude"]), label
+    cached = _geocode_cache_get(query)
+    if cached is not None:
+        return cached
+    found = await _amap_geocode(query)
+    if found is None:
+        try:
+            resp = await _get_http_client(timeout=10.0).get(
+                "https://nominatim.openstreetmap.org/search",
+                params={"q": query, "format": "json", "limit": "1"},
+                headers={"User-Agent": "teslamate-mcp/1.0 (https://github.com/6547709/teslamate-mcp)"},
+            )
+            resp.raise_for_status()
+            results = resp.json()
+            if results:
+                found = (float(results[0]["lat"]), float(results[0]["lon"]),
+                         str(results[0].get("display_name", query)).split(",")[0])
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as e:
+            _log.warning(f"[GEOCODE] Nominatim failed: {type(e).__name__}")
+    if found is not None:
+        _geocode_cache_put(query, *found)
+    return found
+
+
+async def _amap_driving_route(lat1: float, lon1: float, lat2: float, lon2: float) -> dict | None:
+    """Real driving distance, time and tolls from AMAP; None when unavailable."""
+    if not AMAP_GEOCODE_ENABLED:
+        return None
+    o_lat, o_lon = _wgs84_to_gcj02(lat1, lon1)
+    d_lat, d_lon = _wgs84_to_gcj02(lat2, lon2)
+    try:
+        resp = await _get_http_client(timeout=AMAP_TIMEOUT).get(
+            AMAP_DRIVING_URL,
+            params={"key": AMAP_API_KEY, "extensions": "base", "output": "json",
+                    "origin": f"{o_lon:.6f},{o_lat:.6f}",
+                    "destination": f"{d_lon:.6f},{d_lat:.6f}"},
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        if str(data.get("status")) != "1":
+            _log.warning(f"[ROUTE] AMAP error: {data.get('info')}")
+            return None
+        path = data["route"]["paths"][0]
+        km, minutes = float(path["distance"]) / 1000.0, float(path["duration"]) / 60.0
+        if km <= 0 or minutes <= 0:
+            return None
+        tolls = path.get("tolls")
+        return {"km": km, "minutes": minutes,
+                "tolls": float(tolls) if tolls not in (None, "", []) else None}
+    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as e:
+        # Never log the exception text: its URL contains the API key.
+        _log.warning(f"[ROUTE] AMAP request failed: {type(e).__name__}")
+        return None
+
+
+async def _elevation_pair(lat1: float, lon1: float, lat2: float, lon2: float) -> tuple[float, float] | None:
+    """Ground elevation of two points via Open-Meteo (only if it is the active provider)."""
+    if _weather_provider() != "open-meteo":
+        return None
+    data = await _openmeteo_get(OPEN_METEO_ELEVATION_URL, {
+        "latitude": f"{lat1:.4f},{lat2:.4f}", "longitude": f"{lon1:.4f},{lon2:.4f}",
+    })
+    try:
+        a, b = data["elevation"]
+        return float(a), float(b)
+    except (TypeError, KeyError, ValueError):
+        return None
+
+
+def _float_or_none(v) -> float | None:
+    try:
+        return float(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _calc_trip_feasibility(soc: float, km_per_pct: float, distance_km: float, ratio: float,
+                           std: float, lift_range_km: float, reserve: float) -> dict:
+    """Turn a consumption prediction into arrival charge and a recommendation.
+
+    The cautious case adds one standard deviation of the owner's own spread.
+    """
+    need = max(0.0, (ratio * distance_km + lift_range_km) / km_per_pct)
+    need_cautious = max(need, ((ratio + std) * distance_km + lift_range_km) / km_per_pct)
+    arrival, arrival_cautious = soc - need, soc - need_cautious
+    depart = math.ceil(need_cautious + reserve)
+    stops = 0
+    if arrival_cautious >= reserve:
+        verdict = "go"
+    elif depart > 100:
+        verdict = "charge_en_route"
+        # Leave at 90%, then hop between the reserve and 80%.
+        hop = max(10.0, 80.0 - reserve)
+        stops = max(1, math.ceil((need_cautious - (90.0 - reserve)) / hop))
+    elif arrival >= reserve:
+        verdict = "tight"
+    else:
+        verdict = "charge_first"
+    return {
+        "verdict": verdict,
+        "battery_needed_pct": round(need, 1),
+        "battery_needed_cautious_pct": round(need_cautious, 1),
+        "arrival_battery_pct": round(arrival, 1),
+        "arrival_battery_cautious_pct": round(arrival_cautious, 1),
+        "recommended_departure_pct": min(depart, 100),
+        "charging_stops": stops,
+    }
+
+
+@mcp.tool()
+async def tesla_trip_feasibility(
+    destination: str,
+    start_battery_pct: float | None = None,
+    reserve_pct: float = 10,
+    round_trip: bool = False,
+    outside_temp_c: float | None = None,
+    car_id: int | None = None,
+) -> str:
+    """Can I make it? Predict arrival battery for a trip and the charge level to leave with.
+
+    Uses the owner's own consumption at similar temperature and speed, current
+    weather, elevation difference and (with AMAP_API_KEY) the real driving
+    route with tolls. JSON numeric fields are canonical metric.
+
+    Args:
+        destination: City, address or place name (e.g. "杭州西湖")
+        start_battery_pct: Battery at departure (default: current level)
+        reserve_pct: Battery to keep on arrival, 0-50 (default: 10)
+        round_trip: Plan there and back without charging (default: False)
+        outside_temp_c: Override the temperature, e.g. for a trip tomorrow
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info("[TOOL] tesla_trip_feasibility called")
+    destination = (destination or "").strip()
+    if len(destination) < TRIP_COST_MIN_QUERY_LEN:
+        return "❌ 请提供更具体的目的地，例如「杭州西湖」。"
+    if not 0 <= reserve_pct <= 50:
+        return "❌ reserve_pct must be between 0 and 50"
+    if start_battery_pct is not None and not 1 <= start_battery_pct <= 100:
+        return "❌ start_battery_pct must be between 1 and 100"
+    cid = _effective_car_id(car_id)
+    cfg = _get_car_config(cid)
+    now = _utcnow()
+    pos = await _query_one_async(
+        """
+        /* v16:latest_position */
+        SELECT latitude, longitude, battery_level, ideal_battery_range_km, outside_temp, date
+        FROM positions
+        WHERE car_id = %s AND latitude IS NOT NULL AND longitude IS NOT NULL
+          AND battery_level IS NOT NULL
+        ORDER BY date DESC LIMIT 1
+        """,
+        (cid,),
+    )
+    if not pos:
+        return "❌ 没有可用的车辆位置和电量数据。"
+    dest = await _resolve_destination(destination, cid)
+    if dest is None:
+        return f"❌ 找不到目的地「{destination}」，请换一个更完整的地名。"
+
+    lat1, lon1 = float(pos["latitude"]), float(pos["longitude"])
+    lat2, lon2, dest_name = dest
+    level = float(pos["battery_level"])
+    ideal = _float_or_none(pos.get("ideal_battery_range_km"))
+    if ideal and level >= 20:
+        km_per_pct = ideal / level          # already reflects battery degradation
+    elif cfg["kwh_per_km"] > 0:
+        km_per_pct = cfg["range_km"] / 100.0
+    else:
+        return _check_car_config(cid) or "❌ 电量过低，无法推算每 1% 电量对应的续航。"
+
+    wants_weather = outside_temp_c is None and _weather_provider() is not None
+
+    async def _none():
+        return None
+
+    route, elevations, w_from, w_to, rows = await asyncio.gather(
+        _amap_driving_route(lat1, lon1, lat2, lon2),
+        _elevation_pair(lat1, lon1, lat2, lon2),
+        _weather_now(lat1, lon1) if wants_weather else _none(),
+        _weather_now(lat2, lon2) if wants_weather else _none(),
+        _energy_sample_rows(cid, now - timedelta(days=365), now),
+    )
+    if route:
+        one_way_km, minutes, tolls = route["km"], route["minutes"], route["tolls"]
+        route_source = "amap"
+    else:
+        one_way_km = _haversine_km(lat1, lon1, lat2, lon2) * 1.3
+        guess = 30.0 if one_way_km < 30 else 55.0 if one_way_km < 100 else 85.0
+        minutes, tolls, route_source = one_way_km / guess * 60.0, None, "straight_line_x1.3"
+    if one_way_km < 0.5:
+        return f"📍 车已经在「{dest_name}」附近，不需要规划。"
+    speed = one_way_km / (minutes / 60.0)
+
+    temp, temp_source = outside_temp_c, "user"
+    if temp is None:
+        temps = [t for t in (_float_or_none((w or {}).get("temp")) for w in (w_from, w_to))
+                 if t is not None]
+        if temps:
+            temp, temp_source = sum(temps) / len(temps), "weather"
+        else:
+            temp = _float_or_none(pos.get("outside_temp"))
+            temp_source = "car_sensor" if temp is not None else None
+
+    samples = _prepare_energy_samples(rows, cfg["kwh_per_km"])
+    longer = [s for s in samples if s["km"] >= min(20.0, one_way_km / 3.0)]
+    pred = _predict_ratio(longer if len(longer) >= 8 else samples, temp, speed)
+    if pred is None:
+        return "❌ 近一年没有足够的行程数据来推算能耗。"
+
+    legs = 2 if round_trip else 1
+    total_km = one_way_km * legs
+    climb_m = elevations[1] - elevations[0] if elevations else None
+    lift_kwh = 0.0
+    if climb_m is not None:
+        lift_kwh = _lift_kwh(climb_m) + (_lift_kwh(-climb_m) if round_trip else 0.0)
+    lift_range = lift_kwh / cfg["kwh_per_km"] if cfg["kwh_per_km"] > 0 else 0.0
+    soc = float(start_battery_pct) if start_battery_pct is not None else level
+    calc = _calc_trip_feasibility(soc, km_per_pct, total_km, pred["ratio"], pred["std"],
+                                  lift_range, float(reserve_pct))
+    kwh = (calc["battery_needed_pct"] * km_per_pct * cfg["kwh_per_km"]
+           if cfg["kwh_per_km"] > 0 else None)
+
+    trip = "往返" if round_trip else "单程"
+    head = {
+        "go": f"✅ 能到。{trip}到「{dest_name}」约 {_format_distance(total_km)}，到达时约剩 "
+              f"{calc['arrival_battery_pct']:.0f}%，保守估计 {calc['arrival_battery_cautious_pct']:.0f}%。",
+        "tight": f"⚠️ 大概率能到，但余量偏紧。预计剩 {calc['arrival_battery_pct']:.0f}%，"
+                 f"保守估计只有 {calc['arrival_battery_cautious_pct']:.0f}%，"
+                 f"建议先充到 {calc['recommended_departure_pct']}%。",
+        "charge_first": f"🔌 先充电再走。出发前建议充到 {calc['recommended_departure_pct']}%。",
+        "charge_en_route": f"🛣️ 需要途中补电。即使保守地从 90% 出发，也要安排约 "
+                           f"{calc['charging_stops']} 次快充。",
+    }[calc["verdict"]]
+    notes = []
+    if route_source != "amap":
+        notes.append("里程按直线距离 ×1.3 估算，配置 AMAP_API_KEY 后会使用真实路线。")
+    if temp is None:
+        notes.append("没有气温数据，能耗未按温度修正。")
+    if climb_m is None:
+        notes.append("没有海拔数据，未计入爬升。")
+    if pred["confidence"] == "low":
+        notes.append("你在相似温度和车速下的行程很少，预测误差可能较大。")
+    return json.dumps({
+        "summary": head,
+        "destination": dest_name,
+        "round_trip": round_trip,
+        "start_battery_pct": soc,
+        "reserve_pct": reserve_pct,
+        **calc,
+        "distance_km": round(total_km, 1),
+        "drive_minutes": round(minutes * legs),
+        "tolls": round(tolls * legs, 1) if tolls is not None else None,
+        "energy_kwh": round(kwh, 1) if kwh is not None else None,
+        "energy_cost": _format_cost(kwh) if kwh is not None else None,
+        "conditions": {
+            "outside_temp_c": round(temp, 1) if temp is not None else None,
+            "temp_source": temp_source,
+            "avg_speed_kmh": round(speed),
+            "net_climb_m": round(climb_m) if climb_m is not None else None,
+            "route_source": route_source,
+        },
+        "prediction": {
+            "range_used_per_km": round(pred["ratio"], 2),
+            "confidence": pred["confidence"],
+            "similar_km": round(pred["similar_km"]),
+        },
+        "battery_as_of": _format_dt(pos.get("date")),
+        "notes": notes,
+    }, ensure_ascii=False, indent=2)
+
+
+# -- v1.6 Achievement wall ------------------------------------------------------
+
+
+def _reach_sum(events: list[tuple[datetime, float]], target: float) -> tuple[float, datetime | None]:
+    """Cumulative progress and the moment it crossed target."""
+    total, when = 0.0, None
+    for dt, v in events:
+        total += v
+        if when is None and total >= target:
+            when = dt
+    return total, when
+
+
+def _reach_max(events: list[tuple[datetime, float]], target: float) -> tuple[float | None, datetime | None]:
+    """Best single value and the first moment one reached target."""
+    best, when = None, None
+    for dt, v in events:
+        best = v if best is None else max(best, v)
+        if when is None and v >= target:
+            when = dt
+    return best, when
+
+
+def _reach_min(events: list[tuple[datetime, float]], target: float) -> tuple[float | None, datetime | None]:
+    """Lowest single value and the first moment one dropped to target."""
+    best, when = None, None
+    for dt, v in events:
+        best = v if best is None else min(best, v)
+        if when is None and v <= target:
+            when = dt
+    return best, when
+
+
+def _first_seen(events: list[tuple[datetime, object]]) -> list[tuple[datetime, float]]:
+    """(time, 1) each time a new distinct key appears."""
+    seen, out = set(), []
+    for dt, key in events:
+        if key not in (None, "") and key not in seen:
+            seen.add(key)
+            out.append((dt, 1.0))
+    return out
+
+
+def _run_lengths(days: list[tuple[date, datetime, bool]], calendar: bool) -> list[tuple[datetime, float]]:
+    """Length of the current streak after each day; calendar=True needs adjacent dates."""
+    out, run, prev = [], 0, None
+    for d, dt, ok in days:
+        adjacent = prev is not None and d == prev + timedelta(days=1)
+        run = (run + 1 if (adjacent or not calendar) else 1) if ok else 0
+        prev = d
+        out.append((dt, float(run)))
+    return out
+
+
+def _calc_achievement_wall(drives: list[dict], charges: list[dict],
+                           updates: list[dict], kwh_per_km: float) -> list[dict]:
+    """Evaluate every achievement from full history. Rows must be oldest first."""
+    D = []
+    for r in drives:
+        start, end = _local(r.get("start_date")), _local(r.get("end_date"))
+        if start is None or end is None:
+            continue
+        km = float(r.get("distance") or 0)
+        kwh = _drive_kwh(r, kwh_per_km)
+        D.append({**r, "start": start, "end": end, "km": km,
+                  "wh": kwh * 1000 / km if kwh is not None and kwh > 0 and km >= 1 else None})
+    C = [{**r, "start": _local(r.get("start_date")), "end": _local(r.get("end_date"))}
+         for r in charges]
+    C = [c for c in C if c["start"] and c["end"]]
+
+    by_day: dict[date, dict] = {}
+    for d in D:
+        e = by_day.setdefault(d["start"].date(), {"km": 0.0, "trips": 0, "kwh": 0.0, "kwh_km": 0.0, "end": d["end"]})
+        e["km"] += d["km"]
+        e["trips"] += 1
+        e["end"] = d["end"]
+        if d["wh"] is not None:
+            e["kwh"] += d["wh"] * d["km"] / 1000
+            e["kwh_km"] += d["km"]
+    days = sorted(by_day.items())
+
+    visits: dict = defaultdict(int)
+    for d in D:
+        if d.get("end_address_id") is not None:
+            visits[d["end_address_id"]] += 1
+    home = max(visits, key=visits.get) if visits else None
+
+    # Distance covered between two consecutive charges.
+    legs, run_km, ci = [], 0.0, 0
+    for d in D:
+        while ci < len(C) and C[ci]["start"] <= d["start"]:
+            run_km, ci = 0.0, ci + 1
+        run_km += d["km"]
+        legs.append((d["end"], run_km))
+
+    km_ev = [(d["end"], d["km"]) for d in D]
+    temps = [(d["end"], float(d["outside_temp_avg"])) for d in D
+             if d.get("outside_temp_avg") is not None and d["km"] >= 10]
+    span, lo, hi = [], None, None
+    for dt, t in temps:
+        lo, hi = (t if lo is None else min(lo, t)), (t if hi is None else max(hi, t))
+        span.append((dt, hi - lo))
+    ascents = [(d["end"], float(d["ascent"])) for d in D if d.get("ascent") is not None]
+    elevations = [(d["end"], float(d["end_elevation"])) for d in D
+                  if d.get("end_elevation") is not None and -500 <= float(d["end_elevation"]) <= 6000]
+    arrivals = [(d["end"], float(d["end_battery"])) for d in D if d.get("end_battery") is not None]
+    home_arrivals = [(d["end"], float(d["end_battery"])) for d in D
+                     if d.get("end_battery") is not None and home is not None
+                     and d.get("end_address_id") == home]
+    eco_days = _run_lengths(
+        [(day, e["end"], e["kwh"] * 1000 / e["kwh_km"] < 150) for day, e in days if e["kwh_km"] >= 5],
+        calendar=False)
+    frugal = [(d["end"], d["wh"]) for d in D if d["wh"] is not None and d["km"] >= 50]
+    kwh_ev = [(c["end"], float(c.get("charge_energy_added") or 0)) for c in C]
+
+    def count(pred) -> list[tuple[datetime, float]]:
+        return [(d["end"], 1.0) for d in D if pred(d)]
+
+    def crosses_new_year(d) -> bool:
+        return d["end"].year > d["start"].year
+
+    day_km = [(e["end"], e["km"]) for _, e in days]
+    day_trips = [(e["end"], float(e["trips"])) for _, e in days]
+    S, M, L = _reach_sum, _reach_max, _reach_min
+    # (id, title, description, category, rarity, method, events, target, unit)
+    spec = [
+        ("km_1k", "初出茅庐", "累计行驶 1,000 公里", "里程", "common", S, km_ev, 1000, "km"),
+        ("km_10k", "万里起步", "累计行驶 10,000 公里", "里程", "common", S, km_ev, 10000, "km"),
+        ("km_equator", "绕地球一圈", "累计行驶 40,075 公里", "里程", "rare", S, km_ev, 40075, "km"),
+        ("km_100k", "十万公里俱乐部", "累计行驶 100,000 公里", "里程", "epic", S, km_ev, 100000, "km"),
+        ("km_moon", "开到月球", "累计行驶 384,400 公里", "里程", "legendary", S, km_ev, 384400, "km"),
+        ("drive_200", "说走就走", "单次行程达到 200 公里", "里程", "common", M, km_ev, 200, "km"),
+        ("day_500", "千里走单骑", "一天开满 500 公里", "里程", "rare", M, day_km, 500, "km"),
+        ("one_charge_400", "一口气", "两次充电之间跑了 400 公里", "里程", "rare", M, legs, 400, "km"),
+        ("climb_everest", "登顶珠峰", "累计爬升 8,849 米", "山川", "common", S, ascents, 8849, "m"),
+        ("climb_everest_10", "喜马拉雅常客", "累计爬升 10 座珠峰", "山川", "epic", S, ascents, 88490, "m"),
+        ("altitude_3000", "高原来客", "把车停在海拔 3,000 米以上", "山川", "epic", M, elevations, 3000, "m"),
+        ("cold_10", "冰雪勇士", "零下 10 度行驶 10 公里以上", "天气", "rare", L, temps, -10, "°C"),
+        ("hot_38", "火焰山", "38 度高温行驶 10 公里以上", "天气", "rare", M, temps, 38, "°C"),
+        ("temp_span_40", "冰与火之歌", "经历过的气温跨度达到 40 度", "天气", "epic", M, span, 40, "°C"),
+        ("arrive_5", "压线到达", "到达时电量不超过 5%", "电量", "rare", L, arrivals, 5, "%"),
+        ("home_1", "刚好剩 1%", "回到家时电量不超过 1%", "电量", "legendary", L, home_arrivals, 1, "%"),
+        ("eco_streak_7", "黄金右脚", "连续 7 个出行日平均能耗低于 150 Wh/km", "节能", "rare", M, eco_days, 7, "天"),
+        ("eco_50_120", "滑行大师", "50 公里以上的行程能耗不超过 120 Wh/km", "节能", "epic", L, frugal, 120, "Wh/km"),
+        ("streak_30", "风雨无阻", "连续 30 天都开车", "习惯", "rare", M,
+         _run_lengths([(day, e["end"], True) for day, e in days], calendar=True), 30, "天"),
+        ("night_20", "午夜幽灵", "凌晨 0 点到 5 点出发 20 次", "习惯", "rare", S,
+         count(lambda d: d["start"].hour < 5), 20, "次"),
+        ("early_30", "早起的鸟", "清晨 5 点到 7 点出发 30 次", "习惯", "common", S,
+         count(lambda d: 5 <= d["start"].hour < 7), 30, "次"),
+        ("weekend_10", "周末逃跑计划", "周末开出 100 公里以上的行程 10 次", "习惯", "rare", S,
+         count(lambda d: d["start"].weekday() >= 5 and d["km"] >= 100), 10, "次"),
+        ("day_trips_8", "停不下来的陀螺", "一天出行 8 次", "习惯", "rare", M, day_trips, 8, "次"),
+        ("new_year", "在路上跨年", "开着车跨过新年零点", "彩蛋", "legendary", S, count(crosses_new_year), 1, "次"),
+        ("leap_day", "四年一遇", "在 2 月 29 日开过车", "彩蛋", "epic", S,
+         count(lambda d: (d["start"].month, d["start"].day) == (2, 29)), 1, "次"),
+        ("city_10", "城市漫游者", "到过 10 座城市", "探索", "common", S,
+         _first_seen([(d["end"], d.get("end_city")) for d in D]), 10, "座"),
+        ("city_50", "城市收藏家", "到过 50 座城市", "探索", "epic", S,
+         _first_seen([(d["end"], d.get("end_city")) for d in D]), 50, "座"),
+        ("province_10", "点亮十省", "到过 10 个省级地区", "探索", "epic", S,
+         _first_seen([(d["end"], d.get("end_state") or d.get("end_city")) for d in D]), 10, "个"),
+        ("province_20", "半壁江山", "到过 20 个省级地区", "探索", "legendary", S,
+         _first_seen([(d["end"], d.get("end_state") or d.get("end_city")) for d in D]), 20, "个"),
+        ("places_100", "百地巡游", "到过 100 个不同的地点", "探索", "rare", S,
+         _first_seen([(d["end"], d.get("end_address_id")) for d in D]), 100, "个"),
+        ("charge_100", "百充不厌", "累计充电 100 次", "充电", "common", S, [(c["end"], 1.0) for c in C], 100, "次"),
+        ("kwh_1000", "一度电都不浪费", "累计充入 1,000 kWh", "充电", "common", S, kwh_ev, 1000, "kWh"),
+        ("kwh_10000", "私人电厂", "累计充入 10,000 kWh", "充电", "epic", S, kwh_ev, 10000, "kWh"),
+        ("big_charge_60", "大胃王", "一次充入 60 kWh", "充电", "rare", M, kwh_ev, 60, "kWh"),
+        ("charge_places_10", "补能漂流", "在 10 个不同地点充过电", "充电", "rare", S,
+         _first_seen([(c["end"], c.get("address_id")) for c in C]), 10, "个"),
+        ("ota_10", "常更常新", "经历 10 个车机版本", "彩蛋", "common", S,
+         _first_seen([(_local(u.get("start_date")), u.get("version")) for u in updates]), 10, "个"),
+    ]
+    wall = []
+    for aid, title, desc, category, rarity, method, events, target, unit in spec:
+        value, when = method(events, target)
+        if when is not None:
+            pct = 100.0
+        elif method is L or value is None:
+            pct = 0.0   # "drop below" goals have no meaningful percentage
+        else:
+            pct = min(99.9, max(0.0, value / target * 100.0))
+        wall.append({
+            "id": aid, "title": title, "description": desc, "category": category,
+            "rarity": rarity, "unlocked": when is not None,
+            "unlocked_on": when.date().isoformat() if when else None,
+            "current": round(value, 1) if value is not None else None,
+            "target": target, "unit": unit, "progress_pct": round(pct, 1),
+        })
+    return wall
+
+
+@mcp.tool(app=_VIEWER_APP)
+async def tesla_achievement_wall(category: str | None = None, car_id: int | None = None) -> str:
+    """Lifetime achievement wall: 36 badges with rarity, unlock date and progress bars.
+
+    Args:
+        category: Only one of 里程, 山川, 天气, 电量, 节能, 习惯, 探索, 充电, 彩蛋 (default: all)
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info("[TOOL] tesla_achievement_wall called")
+    categories = ("里程", "山川", "天气", "电量", "节能", "习惯", "探索", "充电", "彩蛋")
+    if category is not None and category not in categories:
+        return f"❌ category must be one of: {', '.join(categories)}"
+    cid = _effective_car_id(car_id)
+    return await _cached_result(
+        _vkey("achievement_wall", cid, category), ttl=1800,
+        fn=lambda: _achievement_wall_compute(cid, category),
+    )
+
+
+async def _achievement_wall_compute(cid: int, category: str | None) -> str:
+    drives, charges, updates = await _gather_queries([
+        _life_drives(cid), _life_charges(cid),
+        _query_async("/* v16:updates */ SELECT start_date, version FROM updates "
+                     "WHERE car_id = %s ORDER BY start_date", (cid,)),
+    ])
+    wall = _calc_achievement_wall(drives, charges, updates, _get_car_config(cid)["kwh_per_km"])
+    if category:
+        wall = [a for a in wall if a["category"] == category]
+    done = sorted((a for a in wall if a["unlocked"]), key=lambda a: a["unlocked_on"], reverse=True)
+    close = sorted((a for a in wall if not a["unlocked"] and a["progress_pct"] > 0),
+                   key=lambda a: a["progress_pct"], reverse=True)[:3]
+    summary = f"已解锁 {len(done)}/{len(wall)} 个成就。"
+    if done:
+        summary += f"最近一个是「{done[0]['title']}」（{done[0]['unlocked_on']}）。"
+    if close:
+        summary += f"离「{close[0]['title']}」最近，进度 {int(close[0]['progress_pct'])}%。"
+    notes = []
+    if not any(d.get("ascent") is not None for d in drives):
+        notes.append("数据库没有爬升数据，爬升类成就暂时无法统计，升级 TeslaMate 后可用。")
+    if _get_car_config(cid)["kwh_per_km"] <= 0:
+        notes.append("未配置车辆电池参数，节能类成就无法统计。")
+    return json.dumps({
+        "view": "achievements", "summary": summary,
+        "unlocked_count": len(done), "total_count": len(wall),
+        "almost_there": [a["id"] for a in close],
+        "achievements": done + sorted((a for a in wall if not a["unlocked"]),
+                                      key=lambda a: a["progress_pct"], reverse=True),
+        "notes": notes,
+    }, ensure_ascii=False, indent=2)
+
+
+# -- v1.6 Energy breakdown ------------------------------------------------------
+
+
+def _calc_energy_breakdown(target: dict, samples: list[dict], kwh_per_km: float) -> dict | None:
+    """Explain one drive's consumption against the owner's usual.
+
+    Temperature and speed effects come from the owner's own drives, climbing is
+    physics, and whatever is left is reported as unexplained.
+    """
+    others = [s for s in samples if s["id"] != target["id"]]
+    same = [s for s in others if None not in target["route"] and s["route"] == target["route"]
+            and 0.7 <= s["km"] / target["km"] <= 1.3]
+    if len(same) >= 3:
+        base, basis = same, "same_route"
+    else:
+        base = [s for s in others if 0.5 <= s["km"] / target["km"] <= 2.0]
+        basis = "similar_distance"
+        if len(base) < 5:
+            return None
+    km, base_km = target["km"], sum(s["km"] for s in base)
+
+    def wmean(key):
+        vals = [(s["km"], s[key]) for s in base if s[key] is not None]
+        return sum(w * v for w, v in vals) / sum(w for w, _ in vals) if vals else None
+
+    base_ratio, base_temp, base_speed = wmean("ratio"), wmean("temp"), wmean("speed")
+    to_kwh = km * kwh_per_km
+    diff = (target["ratio"] - base_ratio) * to_kwh
+
+    def model(temp, speed):
+        return _predict_ratio(others, temp, speed)["ratio"]
+
+    factors = []
+    reference = model(base_temp, base_speed)
+    warmed = reference
+    if target["temp"] is not None and base_temp is not None:
+        warmed = model(target["temp"], base_speed)
+        factors.append({"factor": "temperature", "label": "气温与空调",
+                        "kwh": (warmed - reference) * to_kwh,
+                        "detail": f"这趟 {_format_temp(target['temp'])}，平时 {_format_temp(base_temp)}"})
+    at_speed = model(target["temp"] if target["temp"] is not None else base_temp, target["speed"])
+    factors.append({"factor": "speed", "label": "车速与路况", "kwh": (at_speed - warmed) * to_kwh,
+                    "detail": f"这趟平均 {_format_distance(target['speed'])}/h，平时 {_format_distance(base_speed)}/h"})
+    climbs = [(s["km"], _lift_kwh(s["dh"])) for s in base if s["dh"] is not None]
+    if target["dh"] is not None and climbs:
+        usual = sum(k for _, k in climbs) / sum(w for w, _ in climbs) * km
+        factors.append({"factor": "elevation", "label": "海拔变化",
+                        "kwh": _lift_kwh(target["dh"]) - usual,
+                        "detail": f"终点比起点{'高' if target['dh'] >= 0 else '低'} {abs(target['dh']):.0f} 米"})
+    rest = diff - sum(f["kwh"] for f in factors)
+    factors.append({"factor": "other", "label": "其他（风、载重、胎压、急加速等）", "kwh": rest,
+                    "detail": "以上因素解释不了的部分"})
+    for f in factors:
+        f["kwh"] = round(f["kwh"], 2) + 0.0  # avoid "-0.0"
+    return {
+        "basis": basis, "baseline_drives": len(base), "baseline_km": round(base_km),
+        "actual_kwh": round(target["ratio"] * to_kwh, 2),
+        "usual_kwh": round(base_ratio * to_kwh, 2),
+        "difference_kwh": round(diff, 2),
+        "difference_pct": round((target["ratio"] / base_ratio - 1) * 100, 1),
+        "actual_wh_per_km": round(target["ratio"] * kwh_per_km * 1000, 1),
+        "usual_wh_per_km": round(base_ratio * kwh_per_km * 1000, 1),
+        "factors": factors,
+    }
+
+
+@mcp.tool()
+async def tesla_energy_breakdown(drive_id: int | None = None, car_id: int | None = None) -> str:
+    """Where did the energy go? Explain why a drive used more or less than usual.
+
+    Compares with the owner's history on the same route (or similar distances)
+    and splits the difference into temperature, speed, elevation and the rest.
+
+    Args:
+        drive_id: Drive ID from tesla_drives (default: latest drive of 2 km or more)
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info(f"[TOOL] tesla_energy_breakdown called: drive_id={drive_id}")
+    cid = _effective_car_id(car_id)
+    cfg_err = _check_car_config(cid)
+    if cfg_err:
+        return cfg_err
+    return await _cached_result(
+        _vkey("energy_breakdown", cid, drive_id), ttl=300,
+        fn=lambda: _energy_breakdown_compute(cid, drive_id),
+    )
+
+
+async def _energy_breakdown_compute(cid: int, drive_id: int | None) -> str:
+    now = _utcnow()
+    kwh_per_km = _get_car_config(cid)["kwh_per_km"]
+    rows = await _energy_sample_rows(cid, now - timedelta(days=MAX_LOOKBACK_DAYS), now)
+    samples = _prepare_energy_samples(rows, kwh_per_km)
+    target = next((s for s in samples if drive_id is None or s["id"] == drive_id), None)
+    if target is None:
+        return ("❌ 没有可分析的行程。" if drive_id is None else
+                f"❌ 行程 {drive_id} 不存在，或里程不足 2 公里、缺少续航数据，无法分析。")
+    # Recent history only, so old tyres or firmware do not skew "usual".
+    window = [s for s in samples if abs((target["start"] - s["start"]).days) <= 730]
+    result = _calc_energy_breakdown(target, window, kwh_per_km)
+    if result is None:
+        return "❌ 可对比的历史行程不足 5 次，暂时无法分析。"
+    cabin = await _query_one_async(
+        """
+        /* v16:breakdown_cabin */
+        SELECT AVG(CASE WHEN is_climate_on THEN 100.0 ELSE 0.0 END) AS climate_pct,
+               AVG(inside_temp) AS inside_temp
+        FROM positions WHERE drive_id = %s AND is_climate_on IS NOT NULL
+        """,
+        (target["id"],),
+    ) or {}
+    diff = result["difference_kwh"]
+    if abs(result["difference_pct"]) < 5:
+        summary = f"这趟用电 {result['actual_kwh']:.1f} kWh，和平时差不多。"
+    else:
+        word = "多" if diff > 0 else "少"
+        cause = max(result["factors"], key=lambda f: f["kwh"] * (1 if diff > 0 else -1))
+        summary = (f"这趟比平时{word}用 {abs(diff):.1f} kWh（{result['difference_pct']:+.0f}%），"
+                   f"影响最大的是{cause['label']}（{cause['kwh']:+.1f} kWh）。")
+    climate = _float_or_none(cabin.get("climate_pct"))
+    inside = _float_or_none(cabin.get("inside_temp"))
+    return json.dumps({
+        "summary": summary, "drive_id": target["id"], "start": _format_dt(target["start"]),
+        "distance_km": round(target["km"], 1), **result,
+        "cabin": {"climate_on_pct": round(climate) if climate is not None else None,
+                  "inside_temp_c": round(inside, 1) if inside is not None else None},
+        "note": "各项为基于个人历史数据的估算，不是车辆的实测分项。",
+    }, ensure_ascii=False, indent=2)
+
+
+# -- v1.6 Fast charger ranking --------------------------------------------------
+
+
+def _calc_charger_ranking(soc_rows: list[dict], sessions: list[dict], min_sessions: int) -> list[dict]:
+    """Rank fast-charging places by speed at equal SOC, and by price when known.
+
+    Arriving at 70% always looks slow, so each session is compared with the
+    owner's average power at the same battery level rather than by peak power.
+    """
+    by_soc: dict[int, list[float]] = defaultdict(list)
+    curves: dict[int, list[tuple[int, float]]] = defaultdict(list)
+    for r in soc_rows:
+        if r.get("soc") is None or r.get("kw") is None:
+            continue
+        bucket = int(float(r["soc"]) // 5) * 5
+        by_soc[bucket].append(float(r["kw"]))
+        curves[r["charging_process_id"]].append((bucket, float(r["kw"])))
+    typical = {b: sum(v) / len(v) for b, v in by_soc.items()}
+    peaks = {cid: max(kw for _, kw in pts) for cid, pts in curves.items()}
+
+    places: dict[str, list[dict]] = defaultdict(list)
+    for s in sessions:
+        pts = curves.get(s.get("id"))
+        if not pts:
+            continue
+        expected = sum(typical[b] for b, _ in pts)
+        kwh, cost = _float_or_none(s.get("charge_energy_added")), _float_or_none(s.get("cost"))
+        places[s.get("place") or "未知地点"].append({
+            "speed": sum(kw for _, kw in pts) / expected if expected > 0 else 1.0,
+            "peak": peaks[s["id"]], "kwh": kwh or 0.0,
+            "cost": cost if cost is not None and kwh else None,
+            "minutes": _float_or_none(s.get("duration_min")) or 0.0,
+            "last": _coerce_dt(s.get("start_date")),
+        })
+
+    def price_of(group):
+        paid = [x for x in group if x["cost"] is not None]
+        kwh = sum(x["kwh"] for x in paid)
+        return sum(x["cost"] for x in paid) / kwh if kwh > 0 else None
+
+    prices = [p for p in (price_of(g) for g in places.values()) if p]
+    mid_price = _median(prices) if prices else None
+    out = []
+    for name, group in places.items():
+        if len(group) < min_sessions:
+            continue
+        speed = sum(x["speed"] for x in group) / len(group)
+        throttled = sum(1 for x in group if x["speed"] < 0.7)
+        price = price_of(group)
+        score = min(100.0, speed * 70.0)
+        if price is not None and mid_price:
+            price_score = max(0.0, min(100.0, 70.0 + (1 - price / mid_price) * 100.0))
+            score = 0.65 * score + 0.35 * price_score
+        score -= 10.0 * throttled / len(group)
+        minutes = sum(x["minutes"] for x in group)
+        tag = ("样本不足" if len(group) < 2 else
+               "红榜" if score >= 75 else "黑榜" if score < 55 else "普通")
+        out.append({
+            "place": name, "score": round(max(0.0, score)), "tag": tag, "sessions": len(group),
+            "speed_vs_usual_pct": round(speed * 100),
+            "peak_kw": round(max(x["peak"] for x in group)),
+            "avg_kw": round(sum(x["kwh"] for x in group) * 60 / minutes, 1) if minutes > 0 else None,
+            "slow_sessions": throttled,
+            "price_per_kwh": round(price, 2) if price is not None else None,
+            "last_visit": _format_dt(max(x["last"] for x in group if x["last"]))[:10]
+            if any(x["last"] for x in group) else None,
+        })
+    return sorted(out, key=lambda x: (-x["score"], -x["sessions"]))
+
+
+@mcp.tool(app=_VIEWER_APP)
+async def tesla_charger_ranking(days: int | None = 730, min_sessions: int = 1, limit: int = 20,
+                                car_id: int | None = None) -> str:
+    """Fast-charger red/black list from the owner's own sessions.
+
+    Ranks DC charging places by power at equal battery level, price per kWh
+    (when costs are recorded in TeslaMate) and how often the charger was slow.
+
+    Args:
+        days: Look-back window in days (default: 730, None for all time)
+        min_sessions: Hide places with fewer sessions (1-50, default: 1)
+        limit: Maximum places returned (1-100, default: 20)
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info(f"[TOOL] tesla_charger_ranking called: days={days}")
+    try:
+        days = _validate_days(days)
+    except ValueError as e:
+        return f"❌ {e}"
+    if not 1 <= min_sessions <= 50:
+        return "❌ min_sessions must be between 1 and 50"
+    if not 1 <= limit <= 100:
+        return "❌ limit must be between 1 and 100"
+    cid = _effective_car_id(car_id)
+    return await _cached_result(
+        _vkey("charger_ranking", cid, days, min_sessions, limit), ttl=1800,
+        fn=lambda: _charger_ranking_compute(cid, days, min_sessions, limit),
+    )
+
+
+async def _charger_ranking_compute(cid: int, days: int | None, min_sessions: int, limit: int) -> str:
+    start = _cutoff_from_days(days)
+    try:
+        sessions, soc_rows = await _gather_queries([
+            _life_charges(cid, start),
+            _query_async(
+                """
+                /* v16:charger_soc_power */
+                SELECT c.charging_process_id, c.battery_level AS soc, AVG(c.charger_power) AS kw
+                FROM charges c
+                JOIN charging_processes cp ON cp.id = c.charging_process_id
+                WHERE cp.car_id = %s AND cp.end_date IS NOT NULL AND cp.start_date >= %s
+                  AND c.charger_power > 0
+                  AND (c.fast_charger_present IS TRUE OR c.charger_power >= 20)
+                GROUP BY c.charging_process_id, c.battery_level
+                """,
+                (cid, start.isoformat()),
+            ),
+        ])
+    except psycopg2.Error as exc:
+        if getattr(exc, "pgcode", None) not in ("42P01", "42703"):
+            raise
+        return "❌ 数据库没有充电采样数据（charges 表），无法给快充站排名。"
+    ranking = _calc_charger_ranking(soc_rows, sessions, min_sessions)
+    if not ranking:
+        return "❌ 所选时间内没有符合条件的直流快充记录。"
+    rated = [r for r in ranking if r["tag"] != "样本不足"]
+    summary = f"共比较 {len(ranking)} 个快充地点。"
+    if rated:
+        summary += f"综合最好的是「{rated[0]['place']}」（{rated[0]['score']} 分）"
+        summary += f"，最差的是「{rated[-1]['place']}」（{rated[-1]['score']} 分）。" if len(rated) > 1 else "。"
+    notes = ["速度分是和你自己在相同电量下的平均水平比较，100% 表示和平时一样快。"]
+    if any(r["price_per_kwh"] is None for r in ranking):
+        notes.append("部分地点没有录入充电费用，只按速度评分。")
+    return json.dumps({
+        "view": "chargers", "summary": summary, "total_places": len(ranking),
+        "ranking": ranking[:limit], "notes": notes,
+    }, ensure_ascii=False, indent=2)
+
+
+# -- v1.6 Software update impact ------------------------------------------------
+
+
+def _compare_consumption(before: list[dict], after: list[dict]) -> dict:
+    """Compare two sets of drives only where they share temperature bands."""
+    def bands(samples):
+        out: dict[int, list[float]] = defaultdict(lambda: [0.0, 0.0])
+        for s in samples:
+            if s["temp"] is not None:
+                b = out[math.floor(s["temp"] / 5)]
+                b[0] += s["km"]
+                b[1] += s["km"] * s["flat"]
+        return out
+
+    a, b = bands(before), bands(after)
+    matched = old = new = 0.0
+    for band in a.keys() & b.keys():
+        w = min(a[band][0], b[band][0])
+        if w >= 20:
+            matched += w
+            old += w * a[band][1] / a[band][0]
+            new += w * b[band][1] / b[band][0]
+    if matched < 100:
+        return {"matched_km": round(matched), "change_pct": None, "verdict": "insufficient_data"}
+    change = (new / old - 1) * 100
+    return {
+        "matched_km": round(matched), "change_pct": round(change, 1),
+        "verdict": "no_clear_change" if abs(change) < 5 else "higher" if change > 0 else "lower",
+        "confidence": "high" if matched >= 1000 else "medium" if matched >= 300 else "low",
+    }
+
+
+@mcp.tool()
+async def tesla_update_impact(limit: int = 5, window_days: int = 60, car_id: int | None = None) -> str:
+    """Did a software update change consumption? Before/after at matching temperatures.
+
+    Args:
+        limit: How many recent updates to check (1-20, default: 5)
+        window_days: Days compared on each side of an update (14-180, default: 60)
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info("[TOOL] tesla_update_impact called")
+    if not 1 <= limit <= 20:
+        return "❌ limit must be between 1 and 20"
+    if not 14 <= window_days <= 180:
+        return "❌ window_days must be between 14 and 180"
+    cid = _effective_car_id(car_id)
+    return await _cached_result(
+        _vkey("update_impact", cid, limit, window_days), ttl=3600,
+        fn=lambda: _update_impact_compute(cid, limit, window_days),
+    )
+
+
+async def _update_impact_compute(cid: int, limit: int, window_days: int) -> str:
+    rows = await _query_async(
+        """
+        /* v16:updates_recent */
+        SELECT version, start_date, COALESCE(end_date, start_date) AS installed
+        FROM updates WHERE car_id = %s ORDER BY start_date DESC LIMIT %s
+        """,
+        (cid, limit + 1),
+    )
+    if not rows:
+        return "❌ 没有车机升级记录。"
+    now, window = _utcnow(), timedelta(days=window_days)
+    marks = [(r["version"], _coerce_dt(r["installed"])) for r in rows]
+    oldest = marks[min(limit, len(marks)) - 1][1]
+    samples = _prepare_energy_samples(
+        await _energy_sample_rows(cid, oldest - window, now), _get_car_config(cid)["kwh_per_km"])
+    items = []
+    for i, (version, at) in enumerate(marks[:limit]):
+        # Never let a window reach into another version's period.
+        lo = max(at - window, marks[i + 1][1]) if i + 1 < len(marks) else at - window
+        hi = min(at + window, marks[i - 1][1]) if i else min(at + window, now)
+        before = [s for s in samples if lo <= s["start"] < at]
+        after = [s for s in samples if at <= s["start"] < hi]
+        items.append({"version": str(version or "").split(" ")[0], "installed": _format_dt(at)[:10],
+                      "previous_version": str(marks[i + 1][0] or "").split(" ")[0] if i + 1 < len(marks) else None,
+                      "km_before": round(sum(s["km"] for s in before)),
+                      "km_after": round(sum(s["km"] for s in after)),
+                      **_compare_consumption(before, after)})
+    words = {"no_clear_change": "没有明显变化", "higher": "能耗上升", "lower": "能耗下降"}
+    known = next((x for x in items if x["change_pct"] is not None), None)
+    summary = ("升级前后同温度下的行驶里程都不够，暂时无法判断。" if known is None else
+               f"{known['version']} 升级后{words[known['verdict']]}（同温度下 {known['change_pct']:+.1f}%）。")
+    return json.dumps({
+        "summary": summary, "updates": items,
+        "note": "只比较相同 5 度温度段内的行程，变化在 5% 以内视为正常波动。结果说明前后差异，不能证明由升级造成。",
+    }, ensure_ascii=False, indent=2)
+
+
+# -- v1.6 Sale report -----------------------------------------------------------
+
+
+def _calc_range_retention(rows: list[dict]) -> dict | None:
+    """Projected full range early vs recent, from charge-end readings (oldest first)."""
+    full = [float(r["end_ideal_range_km"]) * 100.0 / float(r["end_battery_level"])
+            for r in rows
+            if r.get("end_ideal_range_km") is not None and (r.get("end_battery_level") or 0) >= 60]
+    if len(full) < 6:
+        return None
+    n = min(10, len(full) // 2)
+    early, recent = _median(full[:n]), _median(full[-n:])
+    return {"early_full_range_km": round(early), "recent_full_range_km": round(recent),
+            "retention_pct": round(recent / early * 100, 1), "readings": len(full)}
+
+
+@mcp.tool()
+async def generate_sale_report(format: str = "markdown", car_id: int | None = None) -> str:
+    """One-page condition report for selling the car: battery, charging habits, mileage.
+
+    Contains no VIN, addresses or trip details, so it can be shown to buyers.
+
+    Args:
+        format: "markdown" or "json"
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info("[TOOL] generate_sale_report called")
+    if format not in ("markdown", "json"):
+        return "❌ format must be 'markdown' or 'json'"
+    cid = _effective_car_id(car_id)
+    return await _cached_result(
+        _vkey("sale_report", cid, format), ttl=3600,
+        fn=lambda: _sale_report_compute(cid, format),
+    )
+
+
+async def _sale_report_compute(cid: int, format: str) -> str:
+    cfg = _get_car_config(cid)
+    car, odo, totals, ranges, charge_totals, update, habits_raw = await _gather_queries([
+        _query_one_async("/* v16:sale_car */ SELECT model, trim_badging FROM cars WHERE id = %s", (cid,)),
+        _query_one_async("/* v16:sale_odometer */ SELECT odometer, date FROM positions "
+                         "WHERE car_id = %s AND odometer IS NOT NULL ORDER BY date DESC LIMIT 1", (cid,)),
+        _query_one_async(
+            """
+            /* v16:sale_drives */
+            SELECT MIN(start_date) AS first_drive, COUNT(*) AS trips, COALESCE(SUM(distance), 0) AS km,
+                   SUM(start_ideal_range_km - end_ideal_range_km)
+                       FILTER (WHERE start_ideal_range_km > end_ideal_range_km) AS range_used,
+                   SUM(distance) FILTER (WHERE start_ideal_range_km > end_ideal_range_km) AS range_km,
+                   SUM(distance) FILTER (WHERE start_date >= %s) AS last_year_km
+            FROM drives WHERE car_id = %s AND end_date IS NOT NULL
+            """,
+            ((_utcnow() - timedelta(days=365)).isoformat(), cid)),
+        _query_async(
+            """
+            /* v16:sale_ranges */
+            SELECT end_ideal_range_km, end_battery_level FROM charging_processes
+            WHERE car_id = %s AND end_date IS NOT NULL AND end_battery_level >= 60
+              AND end_ideal_range_km IS NOT NULL
+            ORDER BY start_date
+            """, (cid,)),
+        _query_async(
+            """
+            /* v16:sale_charging */
+            SELECT COALESCE(f.fast, FALSE) AS fast, COUNT(*) AS sessions,
+                   COALESCE(SUM(cp.charge_energy_added), 0) AS kwh
+            FROM charging_processes cp
+            LEFT JOIN (
+                SELECT charging_process_id,
+                       BOOL_OR(fast_charger_present IS TRUE OR charger_power >= 20) AS fast
+                FROM charges GROUP BY charging_process_id
+            ) f ON f.charging_process_id = cp.id
+            WHERE cp.car_id = %s AND cp.end_date IS NOT NULL
+            GROUP BY 1
+            """, (cid,)),
+        _query_one_async("/* v16:sale_update */ SELECT version FROM updates WHERE car_id = %s "
+                         "ORDER BY start_date DESC LIMIT 1", (cid,)),
+        _charging_habits_compute(cid, 365),
+    ], limit=3)
+    totals = totals or {}
+    if not totals.get("trips"):
+        return "❌ 没有行程数据，无法生成报告。"
+    habits = json.loads(habits_raw)
+    kwh_all = sum(float(r.get("kwh") or 0) for r in charge_totals)
+    kwh_fast = sum(float(r.get("kwh") or 0) for r in charge_totals if r.get("fast"))
+    odometer, recorded = _float_or_none((odo or {}).get("odometer")), float(totals.get("km") or 0)
+    range_km = float(totals.get("range_km") or 0)
+    retention = _calc_range_retention(ranges)
+    data = {
+        "generated_on": _utcnow().astimezone(USER_TZ).date().isoformat(),
+        "car": {"model": (car or {}).get("model"), "trim": (car or {}).get("trim_badging"),
+                "software": str((update or {}).get("version") or "").split(" ")[0] or None},
+        "mileage": {
+            "odometer_km": round(odometer) if odometer is not None else None,
+            "recorded_km": round(recorded),
+            "recorded_share_pct": round(min(100.0, recorded / odometer * 100)) if odometer else None,
+            "recorded_since": _format_dt(totals.get("first_drive"))[:10],
+            "last_12_months_km": round(float(totals.get("last_year_km") or 0)),
+        },
+        "battery": retention,
+        "charging": {
+            "total_kwh": round(kwh_all), "fast_charge_energy_pct": round(kwh_fast / kwh_all * 100) if kwh_all else None,
+            "equivalent_full_cycles": round(kwh_all / cfg["kwh"]) if cfg["kwh"] > 0 else None,
+            "sessions": sum(int(r.get("sessions") or 0) for r in charge_totals),
+            "habit_score": habits.get("score"), "habit_grade": habits.get("grade"),
+        },
+        "consumption_wh_per_km": round(float(totals.get("range_used") or 0) * cfg["kwh_per_km"] * 1000 / range_km)
+        if range_km > 0 and cfg["kwh_per_km"] > 0 else None,
+        "disclaimer": "数据来自车主自建的 TeslaMate 记录，不包含事故、维修、保养和质保信息，不能替代专业检测。",
+    }
+    if format == "json":
+        return json.dumps(data, ensure_ascii=False, indent=2)
+
+    def dist(km):
+        return _format_distance(km) if km is not None else "无数据"
+
+    m, c = data["mileage"], data["charging"]
+    title = " ".join(x for x in (f"Model {data['car']['model']}" if data["car"]["model"] else "Tesla",
+                                 data["car"]["trim"]) if x)
+    lines = [f"# {title} 车况报告", "", f"生成日期：{data['generated_on']}", "", "## 里程", "",
+             f"- 表显里程：{dist(m['odometer_km'])}",
+             f"- 有记录的里程：{dist(m['recorded_km'])}，自 {m['recorded_since']} 起"
+             + (f"，覆盖表显里程的 {m['recorded_share_pct']}%" if m["recorded_share_pct"] is not None else ""),
+             f"- 近 12 个月行驶：{dist(m['last_12_months_km'])}", "", "## 电池", ""]
+    if retention:
+        lines += [f"- 满电续航：记录初期 {dist(retention['early_full_range_km'])}，"
+                  f"现在 {dist(retention['recent_full_range_km'])}",
+                  f"- 续航保持率：{retention['retention_pct']}%（相对记录初期，不是相对出厂）"]
+    else:
+        lines.append("- 充电记录不足，无法评估续航保持率")
+    if c["equivalent_full_cycles"] is not None:
+        lines.append(f"- 等效满充循环：约 {c['equivalent_full_cycles']} 次")
+    lines += ["", "## 充电习惯", "", f"- 累计充电：{c['sessions']} 次，共 {c['total_kwh']} kWh"]
+    if c["fast_charge_energy_pct"] is not None:
+        lines.append(f"- 快充电量占比：{c['fast_charge_energy_pct']}%")
+    if c["habit_score"] is not None:
+        lines.append(f"- 近一年充电习惯评分：{c['habit_score']} 分（{c['habit_grade']}）")
+    if data["consumption_wh_per_km"]:
+        lines += ["", "## 能耗", "", f"- 平均能耗：{_format_efficiency(data['consumption_wh_per_km'] / 1000, 1)}"]
+    if data["car"]["software"]:
+        lines += ["", "## 软件", "", f"- 当前版本：{data['car']['software']}"]
+    return "\n".join(lines + ["", f"> {data['disclaimer']}"])
+
+
+# -- v1.6 Track poster ----------------------------------------------------------
+
+_POSTER_W, _POSTER_H = 900, 1200
+_POSTER_THEMES = {  # background, glow, core
+    "neon": ((8, 11, 24), (24, 140, 220), (225, 250, 255)),
+    "sunset": ((22, 10, 20), (235, 90, 50), (255, 240, 205)),
+    "mono": ((12, 12, 12), (130, 130, 130), (255, 255, 255)),
+}
+# 5x7 bitmap glyphs, one 5-bit row per hex pair: keeps the poster dependency-free.
+_POSTER_FONT = {k: bytes.fromhex(v) for k, v in {
+    "0": "0e11131519110e", "1": "040c040404040e", "2": "0e11010204081f", "3": "1f02040201110e",
+    "4": "02060a121f0202", "5": "1f101e0101110e", "6": "0608101e11110e", "7": "1f010204080808",
+    "8": "0e11110e11110e", "9": "0e11110f01020c", "A": "0e11111f111111", "D": "1c12111111121c",
+    "E": "1f10101e10101f", "I": "0e04040404040e", "K": "11121418141211", "L": "1010101010101f",
+    "M": "111b1515111111", "R": "1e11111e141211", "S": "0f10100e01011e", "T": "1f040404040404",
+    "V": "11111111110a04", "Y": "1111110a040404", ",": "000000000c0408", "-": "0000001f000000",
+    " ": "00000000000000",
+}.items()}
+
+
+def _privacy_anchors(rows: list[dict], count: int = 2) -> list[tuple[float, float]]:
+    """Cluster frequent stops (500 m) and return the busiest centres, i.e. home and work."""
+    clusters: list[list[float]] = []
+    for r in sorted(rows, key=lambda r: -int(r.get("visits") or 0)):
+        lat, lon = _float_or_none(r.get("latitude")), _float_or_none(r.get("longitude"))
+        if lat is None or lon is None:
+            continue
+        for c in clusters:
+            if _haversine_km(lat, lon, c[0], c[1]) <= 0.5:
+                c[2] += int(r.get("visits") or 0)
+                break
+        else:
+            clusters.append([lat, lon, int(r.get("visits") or 0)])
+    return [(c[0], c[1]) for c in sorted(clusters, key=lambda c: -c[2])[:count]]
+
+
+def _mask_centres(anchors: list[tuple[float, float]], radius_km: float) -> list[tuple[float, float]]:
+    """Shift each mask by up to half its radius so the gap is not centred on the address."""
+    out = []
+    for lat, lon in anchors:
+        digest = hashlib.sha256(f"{lat:.4f},{lon:.4f},{DB_PASS}".encode()).digest()
+        angle, shift = digest[0] / 256 * 2 * math.pi, radius_km * 0.5 * digest[1] / 256
+        out.append((lat + shift * math.sin(angle) / 111.0,
+                    lon + shift * math.cos(angle) / (111.0 * max(0.1, math.cos(math.radians(lat))))))
+    return out
+
+
+def _poster_lines(points: list[dict], masks: list[tuple[float, float]],
+                  radius_km: float) -> list[list[tuple[float, float]]]:
+    """Split samples into visible polylines, cutting at masks, drives and GPS gaps."""
+    lines, cur, prev_id = [], [], None
+    for p in points:
+        lat, lon = float(p["lat"]), float(p["lon"])
+        hidden = any(_haversine_km(lat, lon, a, b) < radius_km for a, b in masks)
+        if hidden or p["drive_id"] != prev_id or (cur and _haversine_km(lat, lon, *cur[-1]) > 10):
+            if len(cur) > 1:
+                lines.append(cur)
+            cur = []
+        if not hidden:
+            cur.append((lat, lon))
+        prev_id = p["drive_id"]
+    if len(cur) > 1:
+        lines.append(cur)
+    return lines
+
+
+def _poster_segments(lines: list[list[tuple[float, float]]],
+                     local_km: float | None) -> list[tuple[float, float, float, float]]:
+    """Project polylines to canvas pixels, fitted into the area above the caption."""
+    lats = sorted(p[0] for ln in lines for p in ln)
+    lons = sorted(p[1] for ln in lines for p in ln)
+    if local_km:
+        mid_lat, mid_lon = lats[len(lats) // 2], lons[len(lons) // 2]
+        dlat = local_km / 111.0
+        dlon = dlat / max(0.1, math.cos(math.radians(mid_lat)))
+        box = (mid_lat - dlat, mid_lat + dlat, mid_lon - dlon, mid_lon + dlon)
+    else:
+        box = (lats[0], lats[-1], lons[0], lons[-1])
+    k = max(0.1, math.cos(math.radians((box[0] + box[1]) / 2)))
+    span_x, span_y = max((box[3] - box[2]) * k, 1e-4), max(box[1] - box[0], 1e-4)
+    left, top, width, height = 60, 60, _POSTER_W - 120, _POSTER_H - 300
+    scale = min(width / span_x, height / span_y)
+    ox, oy = left + (width - span_x * scale) / 2, top + (height - span_y * scale) / 2
+
+    def xy(p):
+        return ox + (p[1] - box[2]) * k * scale, oy + (box[1] - p[0]) * scale
+
+    def inside(x, y):
+        return left <= x <= left + width and top <= y <= top + height
+
+    segments = []
+    for ln in lines:
+        pts = [xy(p) for p in ln]
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            if inside(x0, y0) and inside(x1, y1):
+                segments.append((x0, y0, x1, y1))
+    return segments
+
+
+def _render_poster_png(segments: list[tuple[float, float, float, float]],
+                       title: str, caption: str, theme: str) -> bytes:
+    """Rasterise glowing tracks into an 8-bit palette PNG using only the stdlib."""
+    w, h, q = _POSTER_W, _POSTER_H, 4
+    core = array("f", bytes(4 * w * h))
+    gw, gh = w // q, h // q
+    glow = array("f", bytes(4 * gw * gh))
+    for x0, y0, x1, y1 in segments:
+        dx, dy = x1 - x0, y1 - y0
+        steps = max(1, math.ceil(max(abs(dx), abs(dy))))
+        flat = abs(dx) >= abs(dy)
+        for i in range(steps):
+            x, y = x0 + dx * i / steps, y0 + dy * i / steps
+            ix, iy = int(x), int(y)
+            # Anti-alias across the minor axis.
+            frac = (y - iy) if flat else (x - ix)
+            at = iy * w + ix
+            core[at] += 1.0 - frac
+            core[at + (w if flat else 1)] += frac
+            glow[(iy // q) * gw + ix // q] += 0.25
+    for i, v in enumerate(glow):                # a road driven 500 times must not white out
+        if v:
+            glow[i] = 1 - math.exp(-v)
+    for radius in (1, 2):                       # two box blurs approximate a soft halo
+        for stride, span, lanes, lane_step in ((1, gw, gh, gw), (gw, gh, gw, 1)):
+            for lane in range(lanes):
+                base = lane * lane_step
+                vals = [glow[base + i * stride] for i in range(span)]
+                acc = sum(vals[:radius])
+                for i in range(span):
+                    if i + radius < span:
+                        acc += vals[i + radius]
+                    if i - radius - 1 >= 0:
+                        acc -= vals[i - radius - 1]
+                    glow[base + i * stride] = acc / (2 * radius + 1)
+    for text, size, top in ((title, 12, h - 210), (caption, 4, h - 90)):
+        x = (w - len(text) * 6 * size + size) // 2
+        for ch in text:
+            for row, bits in enumerate(_POSTER_FONT.get(ch, _POSTER_FONT[" "])):
+                for col in range(5):
+                    if bits >> (4 - col) & 1:
+                        for yy in range(top + row * size, top + (row + 1) * size):
+                            for xx in range(max(0, x + col * size), min(w, x + (col + 1) * size)):
+                                core[yy * w + xx] = 3.0
+            x += 6 * size
+
+    bg, mid, hot = _POSTER_THEMES[theme]
+    palette = bytearray()
+    for i in range(256):
+        t = i / 255
+        a, b, f = (bg, mid, t / 0.55) if t < 0.55 else (mid, hot, (t - 0.55) / 0.45)
+        palette += bytes(round(a[c] + (b[c] - a[c]) * f) for c in range(3))
+    tone = [round(255 * (1 - math.exp(-i / 100))) for i in range(1024)]
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)
+        line = y * w
+        gline = min(gh - 1, y // q) * gw
+        gnext = min(gh - 1, y // q + 1) * gw
+        fy = (y % q) / q
+        halo = [glow[gline + i] * (1 - fy) + glow[gnext + i] * fy for i in range(gw)]
+        halo.append(halo[-1])
+        row = core[line:line + w]
+        raw += bytes(
+            tone[min(1023, int(80 * row[x] + min(75.0, 250 * (
+                halo[x // q] + (halo[x // q + 1] - halo[x // q]) * (x % q) / q))))]
+            for x in range(w))
+
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        return (struct.pack(">I", len(body)) + kind + body
+                + struct.pack(">I", zlib.crc32(kind + body)))
+
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 3, 0, 0, 0))
+            + chunk(b"PLTE", bytes(palette))
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b""))
+
+
+@mcp.tool()
+async def generate_track_poster(
+    year: int | None = None,
+    scope: str = "all",
+    theme: str = "neon",
+    privacy_radius_km: float = 1.0,
+    car_id: int | None = None,
+) -> ToolResult:
+    """Glowing poster (PNG image) of a year's driving tracks, without any base map.
+
+    The surroundings of the two most visited places (usually home and work)
+    are left out.
+
+    Args:
+        year: Calendar year (default: current year); 0 for all time
+        scope: "all" fits every track, "local" zooms to 40 km around the usual area
+        theme: "neon", "sunset" or "mono"
+        privacy_radius_km: Hidden radius around home and work, 0.3-20 (default: 1)
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info(f"[TOOL] generate_track_poster called: year={year} scope={scope}")
+    if scope not in ("all", "local"):
+        return ToolResult(content="❌ scope must be 'all' or 'local'")
+    if theme not in _POSTER_THEMES:
+        return ToolResult(content=f"❌ theme must be one of: {', '.join(_POSTER_THEMES)}")
+    if not 0.3 <= privacy_radius_km <= 20:
+        return ToolResult(content="❌ privacy_radius_km must be between 0.3 and 20")
+    target = _utcnow().astimezone(USER_TZ).year if year is None else year
+    if target != 0 and not 2000 <= target <= 2100:
+        return ToolResult(content="❌ year must be 0 or between 2000 and 2100")
+    cid = _effective_car_id(car_id)
+    summary, png = await _cached_result(
+        _vkey("track_poster", cid, target, scope, theme, privacy_radius_km), ttl=1800,
+        fn=lambda: _track_poster_compute(cid, target, scope, theme, privacy_radius_km),
+    )
+    content = [TextContent(type="text", text=summary)]
+    if png:
+        content.append(Image(data=png, format="png").to_image_content())
+    return ToolResult(content=content)
+
+
+async def _track_poster_compute(cid: int, year: int, scope: str, theme: str,
+                                radius_km: float) -> tuple[str, bytes | None]:
+    if year:
+        start, end = _year_bounds_tz(year)
+    else:
+        start, end = datetime(2000, 1, 1, tzinfo=timezone.utc), _utcnow()
+    bounds = (cid, start.isoformat(), end.isoformat())
+    stops, stats, points = await _gather_queries([
+        _query_async(
+            """
+            /* v16:poster_stops */
+            SELECT a.latitude, a.longitude, COUNT(*) AS visits
+            FROM drives d JOIN addresses a ON a.id = d.end_address_id
+            WHERE d.car_id = %s
+            GROUP BY a.id, a.latitude, a.longitude
+            ORDER BY visits DESC LIMIT 50
+            """, (cid,)),
+        _query_one_async(
+            """
+            /* v16:poster_stats */
+            SELECT COALESCE(SUM(distance), 0) AS km, COUNT(*) AS trips
+            FROM drives WHERE car_id = %s AND end_date IS NOT NULL
+              AND start_date >= %s AND start_date < %s
+            """, bounds),
+        _query_async(
+            f"""
+            /* v16:poster_points */
+            SELECT drive_id, FLOOR(EXTRACT(EPOCH FROM date) / {30 if year else 90}) AS slot,
+                   AVG(latitude) AS lat, AVG(longitude) AS lon
+            FROM positions
+            WHERE car_id = %s AND date >= %s AND date < %s AND drive_id IS NOT NULL
+            GROUP BY drive_id, slot
+            ORDER BY drive_id, slot
+            {_limit_sql(LIMIT_POSTER_POINTS)}
+            """, bounds),
+    ])
+    label = f"{year} 年" if year else "所有年份"
+    if not points:
+        return f"❌ {label}没有轨迹数据。", None
+    anchors = _privacy_anchors(stops)
+    if not anchors:
+        return "❌ 没有地址数据，无法识别并隐藏家和公司，为保护隐私没有生成海报。", None
+
+    def draw() -> bytes | None:
+        lines = _poster_lines(points, _mask_centres(anchors, radius_km), radius_km)
+        segments = _poster_segments(lines, 40.0 if scope == "local" else None) if lines else []
+        if not segments:
+            return None
+        km = float((stats or {}).get("km") or 0)
+        dist = f"{km:,.0f} KM" if USE_METRIC_UNITS else f"{_km_to_mi(km):,.0f} MI"
+        return _render_poster_png(segments, str(year) if year else "TESLA",
+                                  f"{dist} - {int((stats or {}).get('trips') or 0):,} DRIVES", theme)
+
+    png = await asyncio.to_thread(draw)
+    if png is None:
+        return "❌ 隐藏家和公司周边后没有剩余轨迹，可以调小 privacy_radius_km 再试。", None
+    text = (f"🎨 {label}轨迹海报已生成，已隐藏最常去的 {len(anchors)} 个地点周边约 {radius_km:g} 公里的轨迹。"
+            "其他常去地点仍会出现在图中，分享前请确认。")
+    if scope == "all":
+        text += "如果长途让日常路线变得太小，可以用 scope=\"local\" 放大常驻区域。"
+    return text, png
+
+
+# -- v1.6 Car diary -------------------------------------------------------------
+
+_DIARY_VOICES = {
+    "tsundere": "傲娇：嘴上嫌弃主人，其实很在意，偶尔说漏嘴。",
+    "sarcastic": "毒舌：吐槽犀利但不伤人，每段至少有一个好笑的点。",
+    "butler": "管家：彬彬有礼、措辞考究，称呼主人为「您」，含蓄地提出建议。",
+}
+
+
+def _calc_diary_events(drives: list[dict], charges: list[dict], known_places: set,
+                       end: datetime) -> list[dict]:
+    """Pick the moments of the week worth writing about, in time order."""
+    D = [{**d, "s": _local(d.get("start_date")), "e": _local(d.get("end_date"))} for d in drives]
+    D = [d for d in D if d["s"] and d["e"]]
+    events: list[tuple[datetime, str, str]] = []
+
+    def stamp(dt):
+        return dt.strftime("%m-%d %H:%M")
+
+    for d in D:
+        if d["e"].hour < 5:
+            events.append((d["e"], "late_night", f"{stamp(d['e'])} 凌晨才停在{d.get('end_place') or '某处'}"))
+        battery = d.get("end_battery")
+        if battery is not None and float(battery) <= 15:
+            events.append((d["e"], "hungry", f"{stamp(d['e'])} 到达时电量只剩 {float(battery):.0f}%"))
+    seen = set(known_places)
+    for d in D:
+        key = d.get("end_address_id")
+        if key is not None and key not in seen:
+            seen.add(key)
+            events.append((d["e"], "new_place", f"{stamp(d['e'])} 第一次去{d.get('end_place') or '一个新地方'}"))
+    if D:
+        far = max(D, key=lambda d: float(d.get("distance") or 0))
+        events.append((far["e"], "longest_drive",
+                       f"{stamp(far['s'])} 本期最长一程，{_format_distance(float(far.get('distance') or 0))}，"
+                       f"到{far.get('end_place') or '某处'}"))
+        temps = [d for d in D if d.get("outside_temp_avg") is not None]
+        if temps:
+            cold = min(temps, key=lambda d: d["outside_temp_avg"])
+            hot = max(temps, key=lambda d: d["outside_temp_avg"])
+            if cold["outside_temp_avg"] <= 3:
+                events.append((cold["s"], "cold", f"{stamp(cold['s'])} 在 {_format_temp(cold['outside_temp_avg'])} 出门"))
+            if hot["outside_temp_avg"] >= 33:
+                events.append((hot["s"], "hot", f"{stamp(hot['s'])} 在 {_format_temp(hot['outside_temp_avg'])} 出门"))
+        gaps = [(b["s"] - a["e"], a) for a, b in zip(D, D[1:])] + [(end - D[-1]["e"], D[-1])]
+        gap, last = max(gaps, key=lambda g: g[0])
+        if gap >= timedelta(hours=24):
+            events.append((last["e"], "lonely", f"{stamp(last['e'])} 起在{last.get('end_place') or '原地'}"
+                                                f"连续停了 {gap.total_seconds() / 3600:.0f} 小时"))
+    for c in charges:
+        at = _local(c.get("start_date"))
+        if at:
+            events.append((at, "charge", f"{stamp(at)} 在{c.get('place') or '某处'}充电，"
+                                         f"{c.get('start_battery_level')}% 到 {c.get('end_battery_level')}%"))
+    return [{"type": kind, "text": text} for _, kind, text in sorted(events, key=lambda e: e[0])]
+
+
+@mcp.tool()
+async def get_car_diary_material(days: int = 7, personality: str = "tsundere",
+                                 car_id: int | None = None) -> str:
+    """Facts and writing guide for a diary written by the car in first person.
+
+    The assistant should write the diary from the returned events and follow
+    `writing_guide`; it must not invent events.
+
+    Args:
+        days: Days covered, 1-31 (default: 7)
+        personality: "tsundere" (傲娇), "sarcastic" (毒舌) or "butler" (管家)
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info(f"[TOOL] get_car_diary_material called: days={days}")
+    if personality not in _DIARY_VOICES:
+        return f"❌ personality must be one of: {', '.join(_DIARY_VOICES)}"
+    try:
+        days = _validate_days(days, 31)
+    except ValueError as e:
+        return f"❌ {e}"
+    cid = _effective_car_id(car_id)
+    return await _cached_result(
+        _vkey("car_diary", cid, days, personality), ttl=300,
+        fn=lambda: _car_diary_compute(cid, days, personality),
+    )
+
+
+async def _car_diary_compute(cid: int, days: int, personality: str) -> str:
+    end = _utcnow()
+    start = end - timedelta(days=days)
+    drives, charges, car = await _gather_queries([
+        _life_drives(cid, start, end), _life_charges(cid, start, end),
+        _query_one_async("/* v16:diary_car */ SELECT name, model FROM cars WHERE id = %s", (cid,)),
+    ])
+    places = list({d["end_address_id"] for d in drives if d.get("end_address_id") is not None})
+    known = set()
+    if places:
+        known = {r["addr_id"] for r in await _query_async(
+            """
+            /* v16:diary_known_places */
+            SELECT DISTINCT end_address_id AS addr_id FROM drives
+            WHERE car_id = %s AND start_date < %s AND end_address_id = ANY(%s)
+            """, (cid, start.isoformat(), places))}
+    events = _calc_diary_events(drives, charges, known, end)
+    name = (car or {}).get("name") or (f"Model {car['model']}" if car and car.get("model") else "小特")
+    return json.dumps({
+        "car_name": name,
+        "period": {"from": _format_dt(start)[:10], "to": _format_dt(end)[:10]},
+        "totals": {"trips": len(drives), "charges": len(charges),
+                   "distance": _format_distance(sum(float(d.get("distance") or 0) for d in drives))},
+        "events": events,
+        "writing_guide": [
+            f"以{name}的第一人称写一篇 200 到 400 字的中文日记，读者是车主。",
+            _DIARY_VOICES[personality],
+            "只写 events 和 totals 里有的事，挑最有意思的三到五件，不要编造，也不要逐条罗列。",
+            "没有出行记录时，写一篇独自停在原地的日记。" if not drives else "结尾留一句对下周的期待。",
+        ],
+    }, ensure_ascii=False, indent=2)
+
+
+# -- v1.6 Trivia ----------------------------------------------------------------
+
+
+def _number_options(value: float, rng: random.Random, fmt) -> tuple[list[str], int] | None:
+    """Four distinct, plausible numbers including the right one."""
+    factors = rng.sample([0.45, 0.6, 0.75, 1.35, 1.6, 2.0], 3)
+    right = fmt(value)
+    options = [right] + [fmt(value * f) for f in factors]
+    if len(set(options)) < 4:
+        return None
+    rng.shuffle(options)
+    return options, options.index(right)
+
+
+def _calc_trivia(drives: list[dict], charges: list[dict], rng: random.Random) -> list[dict]:
+    """Build every multiple-choice question the data supports."""
+    D = [(d, _local(d.get("start_date"))) for d in drives]
+    D = [(d, s) for d, s in D if s]
+    if not D:
+        return []
+    out = []
+
+    def add(question, options, answer, fact):
+        out.append({"question": question, "options": options, "answer_index": answer, "fact": fact})
+
+    def add_ranked(question, scores: dict, fmt, fact):
+        """Right answer is the clear winner; wrong ones are other real entries."""
+        top = sorted(scores, key=scores.get, reverse=True)
+        if len(top) < 4 or scores[top[0]] == scores[top[1]]:
+            return
+        options = [fmt(x) for x in [top[0]] + rng.sample(top[1:], 3)]
+        if len(set(options)) < 4:
+            return
+        right = options[0]
+        rng.shuffle(options)
+        add(question, options, options.index(right), fact(top[0], scores[top[0]]))
+
+    def add_number(question, value, fmt, fact):
+        made = _number_options(value, rng, fmt) if value else None
+        if made:
+            add(question, *made, fact)
+
+    places: dict = defaultdict(int)
+    for d, _ in D:
+        if d.get("end_place"):
+            places[d["end_place"]] += 1
+    # Home and work are too easy, so ask about the third most visited and below.
+    for name in sorted(places, key=places.get, reverse=True)[:2]:
+        del places[name]
+    add_ranked("除了家和公司，去年到现在去得最多的是哪里？", places, str, lambda k, v: f"{k}，一共去了 {v} 次。")
+    months, weekdays, hours, longest = defaultdict(float), defaultdict(int), defaultdict(int), {}
+    for d, s in D:
+        km = float(d.get("distance") or 0)
+        months[(s.year, s.month)] += km
+        weekdays[s.weekday()] += 1
+        hours[s.hour] += 1
+        if d.get("end_place"):
+            longest[d["end_place"]] = max(longest.get(d["end_place"], 0.0), km)
+    names = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+    add_ranked("哪个月开得最多？", months, lambda m: f"{m[0]} 年 {m[1]} 月",
+               lambda m, v: f"{m[0]} 年 {m[1]} 月，开了 {_format_distance(v)}。")
+    add_ranked("一周里哪天出门次数最多？", weekdays, lambda i: names[i], lambda i, v: f"{names[i]}，共 {v} 次。")
+    add_ranked("最常在几点出发？", hours, lambda h: f"{h} 点到 {h + 1} 点", lambda h, v: f"{h} 点多，共 {v} 次。")
+    add_ranked("单次开得最远的那一程，终点是哪里？", longest, str, lambda k, v: f"{k}，那一程有 {_format_distance(v)}。")
+    total = sum(float(d.get("distance") or 0) for d, _ in D)
+    add_number("这段时间一共开了多远？", total, lambda v: _format_distance(round(v / 10) * 10),
+               f"一共 {_format_distance(total)}。")
+    add_number("这段时间一共充了多少次电？", len(charges), lambda v: f"{round(v)} 次", f"一共 {len(charges)} 次。")
+    add_number("一共开了多少趟？", len(D), lambda v: f"{round(v)} 趟", f"一共 {len(D)} 趟。")
+    lows = [float(d["end_battery"]) for d, _ in D if d.get("end_battery") is not None]
+    if lows:
+        add_number("到达目的地时，电量最低剩过多少？", min(lows), lambda v: f"{round(v)}%", f"最低剩过 {min(lows):.0f}%。")
+    return out
+
+
+@mcp.tool()
+async def generate_car_trivia(count: int = 5, seed: int | None = None, car_id: int | None = None) -> str:
+    """Family quiz about the car: multiple-choice questions from the last 12 months.
+
+    The assistant hosts the game: ask one question at a time and only reveal
+    the answer after the player has guessed.
+
+    Args:
+        count: Number of questions, 1-9 (default: 5)
+        seed: Fix the random choice to replay the same quiz (default: new quiz each time)
+        car_id: Filter by vehicle ID (default: TESLA_CAR_ID env or first car)
+    """
+    _log.info("[TOOL] generate_car_trivia called")
+    if not 1 <= count <= 9:
+        return "❌ count must be between 1 and 9"
+    cid = _effective_car_id(car_id)
+    start = _utcnow() - timedelta(days=365)
+    drives, charges = await _gather_queries([_life_drives(cid, start), _life_charges(cid, start)])
+    rng = random.Random(seed)
+    questions = _calc_trivia(drives, charges, rng)
+    if not questions:
+        return "❌ 近一年的行程数据太少，还出不了题。"
+    picked = rng.sample(questions, min(count, len(questions)))
+    return json.dumps({
+        "host_rules": [
+            "一次只问一题，列出四个选项，等玩家回答后再公布答案和 fact。",
+            "不要提前透露 answer_index，也不要一次展示所有题目。",
+            "全部答完后报出得分，并给一句俏皮的点评。",
+        ],
+        "questions": picked,
+    }, ensure_ascii=False, indent=2)
+
+
+# -- v1.6 Prompt templates ------------------------------------------------------
+# MCP clients list these as ready-made commands, so nobody has to remember tools.
+
+
+@mcp.prompt(title="每日早报")
+def daily_briefing() -> str:
+    """今天用车前需要知道的事"""
+    return ("请给我一份简短的用车早报，不超过 150 字。依次调用 tesla_parking_status、tesla_alerts 和 "
+            "tesla_weather，告诉我电量够不够今天用、有没有需要处理的告警、天气是否影响用车。没有异常就一句话带过。")
+
+
+@mcp.prompt(title="长途出发前检查")
+def road_trip_check(destination: str) -> str:
+    """检查电量、胎压和能否到达目的地"""
+    return (f"我准备开车去「{destination}」。请调用 tesla_trip_feasibility（destination 填这个地点）、"
+            "tesla_tpms_status 和 tesla_alerts，先用一句话告诉我能不能直接出发，再列出出发前要做的事。"
+            "如果需要途中补电，再用 tesla_charger_ranking 看看我以前用过的快充站，只推荐确定顺路的。")
+
+
+@mcp.prompt(title="周末复盘")
+def weekly_review() -> str:
+    """回顾这一周的用车情况"""
+    return ("请复盘我这一周的用车。调用 tesla_period_insights（period 填 week）和 tesla_achievement_wall，"
+            "说说和上周相比最明显的两三个变化、可能的原因，以及离哪个成就最近。语气轻松，不要罗列所有数字。")
+
+
+@mcp.prompt(title="爱车日记")
+def car_diary(personality: str = "tsundere") -> str:
+    """让车用第一人称写这一周的日记"""
+    return (f"请调用 get_car_diary_material（personality 填 {personality}），"
+            "然后按返回的 writing_guide 写日记，直接给出日记正文。")
+
+
+@mcp.prompt(title="猜猜我的车")
+def car_quiz() -> str:
+    """用真实用车数据玩问答游戏"""
+    return "我们来玩「猜猜我的车」。请调用 generate_car_trivia 出 5 道题，按 host_rules 主持，一次只问一题。"
+
+
+@mcp.prompt(title="这趟为什么费电")
+def explain_last_drive() -> str:
+    """分析最近一次行程的能耗"""
+    return ("请调用 tesla_energy_breakdown 分析我最近一次行程，用大白话解释比平时多用或少用电的原因，"
+            "并说明哪些是我能改变的。")
 
 
 # -- Entry point ---------------------------------------------------------------

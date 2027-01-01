@@ -54,7 +54,7 @@ docker pull ghcr.io/6547709/teslamate-mcp:1.5.0   # 或 :latest
 
 ## 功能特性
 
-**58 个工具**，分为十一大类 — 多车辆支持，所有工具都支持可选的 `car_id` 参数
+**67 个工具**，分为十二大类 — 多车辆支持，所有工具都支持可选的 `car_id` 参数
 
 **多车辆支持：** 所有工具都支持可选的 `car_id` 参数来查询特定车辆。使用 `tesla_cars()` 列出所有已注册的车辆。
 
@@ -172,6 +172,26 @@ docker pull ghcr.io/6547709/teslamate-mcp:1.5.0   # 或 :latest
 | `tesla_route_compare` | 相同起终点路线对比（季节差异、最近 vs 平均） |
 | `tesla_trip_stitch` | 将短停分隔的连续行程拼成多段完整出行 |
 | `tesla_city_footprint` | 点亮城市/省份/国家足迹 |
+
+### 🚀 出行决策与玩法（新增）
+
+| 工具 | 说明 |
+|------|------|
+| `tesla_trip_feasibility` | 这趟能不能开到：按你自己在相似气温和车速下的能耗、天气、海拔预测到达电量，并建议出发电量 |
+| `tesla_energy_breakdown` | 这趟电去哪了：和同路线历史对比，拆分气温、车速、海拔等影响 |
+| `tesla_charger_ranking` | 快充站红黑榜：在相同电量下比较功率，并参考每度电价格 |
+| `tesla_update_impact` | 车机升级前后在相同温度段的能耗对比 |
+| `generate_sale_report` | 卖车用的一页车况报告，不含 VIN、地址和行程 |
+| `tesla_achievement_wall` | 36 个成就，带稀有度、解锁日期和进度 |
+| `generate_track_poster` | 年度轨迹发光海报（PNG），自动隐去最常去的两个地点周边 |
+| `get_car_diary_material` | 爱车日记素材：傲娇、毒舌或管家口吻 |
+| `generate_car_trivia` | 用真实数据出题的问答游戏 |
+
+**提示模板**：支持 MCP prompts 的客户端可直接选用「每日早报」「长途出发前检查」「周末复盘」「爱车日记」「猜猜我的车」「这趟为什么费电」。
+
+**对话内图表**：在支持 [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) 的客户端（如 Claude 网页版和桌面版）中，热力图、充电曲线、成就墙和充电站红黑榜会显示为可交互图表；其他客户端仍返回原来的文字结果。
+
+> `tesla_trip_feasibility` 配置 `AMAP_API_KEY` 后使用高德真实路线和过路费，否则按直线距离 ×1.3 估算。海拔来自 Open-Meteo，`WEATHER_PROVIDER` 为 `off` 或 `qweather` 时不查询。
 
 ### 🎨 分享卡片（v1.3 新增）
 
@@ -293,6 +313,9 @@ services:
       # - TESLA_LIMIT_CHARGING_STABILITY_ROWS=5000 # tesla_charging_stability 采样行上限
       # - TESLA_LIMIT_ROUTE_DRIVES=1000            # tesla_route_compare 行程行上限
       # - TESLA_LIMIT_TRIP_STITCH=1000             # tesla_trip_stitch 输入行程上限
+      # - TESLA_LIMIT_LIFE_DRIVES=50000            # 成就墙等工具读取的行程上限
+      # - TESLA_LIMIT_ENERGY_SAMPLES=10000         # 能耗模型读取的行程上限
+      # - TESLA_LIMIT_POSTER_POINTS=200000         # 轨迹海报采样点上限
       # - TESLA_ALERT_LOW_BATTERY_PCT=15           # tesla_alerts 低电量阈值(%)
       # - TESLA_ALERT_VAMPIRE_PCT=5                # tesla_alerts 单次驻车掉电阈值(%)
       # - TESLA_ALERT_CHARGE_STUCK_HOURS=24        # tesla_alerts 充电未结束阈值(小时)

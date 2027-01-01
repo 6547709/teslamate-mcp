@@ -60,6 +60,8 @@ _NOW = datetime.now(timezone.utc)
 
 def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
     s = " ".join(sql.lower().split())
+    if "/* v16:" in s:
+        return _fake_v16(s)
     # ---- v1.3 fixtures keyed by SQL marker comment -------------------------
     if "/* v13:annual_drives */" in s:
         return [
@@ -414,8 +416,61 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
     return []
 
 
+def _v16_drive(i: int, **over) -> dict:
+    """A 20 km drive that uses 24 km of range; oldest i is most recent."""
+    start = _NOW - timedelta(days=i, hours=3)
+    row = {"id": 1000 - i, "start_date": start, "end_date": start + timedelta(minutes=30),
+           "distance": 20.0, "duration_min": 30, "start_ideal_range_km": 400.0,
+           "end_ideal_range_km": 376.0, "outside_temp_avg": 15.0,
+           "start_address_id": 10, "end_address_id": 20,
+           "start_elevation": 10, "end_elevation": 10, "ascent": 50,
+           "end_battery": 60, "end_place": f"P{i % 6}", "end_city": "上海市", "end_state": None}
+    row.update(over)
+    return row
+
+
+def _fake_v16(s: str) -> list[dict]:
+    if "v16:life_drives" in s:
+        return [_v16_drive(i) for i in range(40)]
+    if "v16:energy_samples" in s:
+        return [_v16_drive(i) for i in range(40)]
+    if "v16:life_charges" in s:
+        return [{"id": 1, "start_date": _NOW - timedelta(days=2),
+                 "end_date": _NOW - timedelta(days=2) + timedelta(minutes=40), "duration_min": 40,
+                 "start_battery_level": 20, "end_battery_level": 80, "charge_energy_added": 45.0,
+                 "cost": 60.0, "address_id": 5, "place": "超充A"}]
+    if "v16:charger_soc_power" in s:
+        return [{"charging_process_id": 1, "soc": soc, "kw": 100.0} for soc in range(20, 80)]
+    if "v16:latest_position" in s:
+        return [{"latitude": 31.2, "longitude": 121.5, "battery_level": 80, "date": _NOW,
+                 "ideal_battery_range_km": 400.0, "outside_temp": 15.0}]
+    if "v16:resolve_destination" in s:
+        return [{"latitude": 31.5, "longitude": 121.5, "label": "万达广场, Shanghai"}]
+    if "v16:updates" in s:
+        return [{"version": "2026.2 abc", "start_date": _NOW - timedelta(days=20),
+                 "installed": _NOW - timedelta(days=20)}]
+    if "v16:sale_drives" in s:
+        return [{"first_drive": _NOW - timedelta(days=400), "trips": 40, "km": 800.0,
+                 "range_used": 960.0, "range_km": 800.0, "last_year_km": 700.0}]
+    if "v16:sale_ranges" in s:
+        return [{"end_ideal_range_km": 400.0 - i, "end_battery_level": 80} for i in range(10)]
+    if "v16:sale_charging" in s:
+        return [{"fast": False, "sessions": 30, "kwh": 750.0}, {"fast": True, "sessions": 5, "kwh": 250.0}]
+    if "v16:poster_stops" in s:
+        return [{"latitude": 31.2, "longitude": 121.5, "visits": 90},
+                {"latitude": 31.3, "longitude": 121.6, "visits": 80}]
+    if "v16:poster_stats" in s:
+        return [{"km": 1234.0, "trips": 56}]
+    if "v16:poster_points" in s:
+        return [{"drive_id": 1, "slot": i, "lat": 31.2 + i * 0.01, "lon": 121.5 + i * 0.01}
+                for i in range(40)]
+    return []   # cars, odometer, known places, cabin: exercise the missing-data paths
+
+
 def _fake_query_one(sql: str, params: tuple = ()):
     s = " ".join(sql.lower().split())
+    if "/* v16:" in s:
+        return next(iter(_fake_v16(s)), None)
     if "/* v13:annual_extremes */" in s:
         return {"longest_drive_km": 320.0, "fastest_kmh": 165.0,
                 "coldest_drive_c": -5.0, "hottest_drive_c": 38.0,
@@ -1110,6 +1165,7 @@ def test_unit():
 TOOL_ARGS = {
     "tesla_trips_by_category": {"category": "shopping", "limit": 5, "days": 30},
     "tesla_trip_cost": {"destination": "万达广场"},
+    "tesla_trip_feasibility": {"destination": "万达广场"},
     "tesla_driving_score": {"period": "recent_n", "n": 10},
     "tesla_efficiency": {"days": 30},
     "tesla_drives": {"days": 30},
@@ -1155,6 +1211,10 @@ async def test_tools():
                     res = await fn(**args)
                 else:
                     res = fn(**args)
+                if isinstance(res, tesla.ToolResult):   # image tools
+                    check(f"tool {name}() returns text + image",
+                          [c.type for c in res.content] == ["text", "image"], str(res.content)[:200])
+                    continue
                 check(f"tool {name}() returns str", isinstance(res, str) and len(res) > 0,
                       f"type={type(res)}")
             except Exception as e:  # noqa: BLE001
@@ -3052,8 +3112,236 @@ def test_quality_fixes():
           str(_dq_ok)[:300])
 
 
+def _run_with(coro_fn, **patches):
+    """Run an async call with tesla module attributes temporarily replaced."""
+    saved = {k: getattr(tesla, k) for k in patches}
+    try:
+        for k, v in patches.items():
+            setattr(tesla, k, v)
+        return asyncio.run(coro_fn())
+    finally:
+        for k, v in saved.items():
+            setattr(tesla, k, v)
+
+
+def test_v16_features():
+    import json
+    import random
+    import zlib
+
+    print("\n[v1.6] Owner tools")
+    tesla._query, tesla._query_one = _fake_query, _fake_query_one
+
+    # -- coordinates ---------------------------------------------------------
+    g = tesla._wgs84_to_gcj02(31.2, 121.5)
+    back = tesla.gcj02_to_wgs84(*g)
+    check("v16 wgs84->gcj02 round trip < 5 m",
+          tesla._haversine_km(31.2, 121.5, *back) < 0.005 and g != (31.2, 121.5), str(back))
+    check("v16 wgs84->gcj02 unchanged abroad", tesla._wgs84_to_gcj02(51.5, -0.1) == (51.5, -0.1))
+
+    # -- energy model ----------------------------------------------------------
+    kpk = 0.15
+    rows = ([_v16_drive(i) for i in range(20)]
+            + [_v16_drive(i + 20, outside_temp_avg=-5.0, end_ideal_range_km=368.0) for i in range(20)])
+    samples = tesla._prepare_energy_samples(rows, kpk)
+    warm, cold = (tesla._predict_ratio(samples, t, 40) for t in (15, -5))
+    check("v16 model separates warm and cold",
+          abs(warm["ratio"] - 1.2) < 0.01 and abs(cold["ratio"] - 1.6) < 0.01, f"{warm} {cold}")
+    check("v16 model confidence drops far from known conditions",
+          tesla._predict_ratio(samples, 15, 200)["confidence"] == "low")
+    check("v16 model without samples", tesla._predict_ratio([], 15, 40) is None)
+    bad = tesla._prepare_energy_samples([_v16_drive(0, end_ideal_range_km=None),
+                                         _v16_drive(1, end_ideal_range_km=399.0)], kpk)
+    check("v16 broken range readings skipped", bad == [])
+    climb = tesla._prepare_energy_samples([_v16_drive(0, end_elevation=510)], kpk)[0]
+    check("v16 climbing removed from flat ratio", climb["flat"] < climb["ratio"])
+    check("v16 descent recovers less than climb costs",
+          0 < -tesla._lift_kwh(-1000) < tesla._lift_kwh(1000))
+
+    # -- feasibility -----------------------------------------------------------
+    calc = tesla._calc_trip_feasibility
+    check("v16 feasibility go", calc(80, 5, 100, 1.2, 0.1, 0, 10)["verdict"] == "go")
+    r = calc(40, 5, 120, 1.2, 0.1, 0, 10)
+    check("v16 feasibility tight", r["verdict"] == "tight" and r["arrival_battery_pct"] == 11.2, str(r))
+    r = calc(30, 5, 200, 1.2, 0.1, 0, 10)
+    check("v16 feasibility charge_first",
+          r["verdict"] == "charge_first" and r["recommended_departure_pct"] == 62, str(r))
+    r = calc(90, 5, 600, 1.2, 0.1, 0, 10)
+    check("v16 feasibility charge_en_route",
+          r["verdict"] == "charge_en_route" and r["charging_stops"] == 2, str(r))
+
+    async def _route(*a):
+        return {"km": 50.0, "minutes": 75.0, "tolls": 15.0}
+
+    async def _elev(*a):
+        return 0.0, 500.0
+
+    async def _wx(*a):
+        return {"temp": "15"}    # QWeather returns strings
+
+    async def _call(**kw):
+        return json.loads(await tesla.tesla_trip_feasibility("万达广场", **kw))
+
+    patches = {"_amap_driving_route": _route, "_elevation_pair": _elev,
+               "_weather_now": _wx, "WEATHER_PROVIDER": "open-meteo"}
+    one = _run_with(lambda: _call(), **patches)
+    two = _run_with(lambda: _call(round_trip=True), **patches)
+    check("v16 feasibility uses route, weather, climb",
+          one["distance_km"] == 50.0 and one["tolls"] == 15.0
+          and one["conditions"]["outside_temp_c"] == 15.0
+          and one["conditions"]["net_climb_m"] == 500
+          and one["battery_needed_pct"] > 50 * 1.2 / 5, str(one))
+    check("v16 feasibility round trip doubles distance, not climb",
+          two["distance_km"] == 100.0
+          and two["battery_needed_pct"] < 2 * one["battery_needed_pct"], str(two))
+
+    class _Resp:
+        def raise_for_status(self): pass
+        def json(self):
+            return {"status": "1", "route": {"paths": [
+                {"distance": "27364", "duration": "3135", "tolls": "0"}]}}
+
+    class _Client:
+        params = None
+        async def get(self, url, params=None, **kw):
+            _Client.params = params
+            return _Resp()
+
+    got = _run_with(lambda: tesla._amap_driving_route(31.2, 121.5, 31.3, 121.6),
+                    AMAP_GEOCODE_ENABLED=True, _get_http_client=lambda timeout=0: _Client())
+    check("v16 amap route parsed", got == {"km": 27.364, "minutes": 52.25, "tolls": 0.0}, str(got))
+    check("v16 amap origin is lon,lat in GCJ-02",
+          _Client.params["origin"].startswith("121.50") and _Client.params["origin"] != "121.500000,31.200000",
+          str(_Client.params))
+
+    # -- achievements ------------------------------------------------------------
+    drives = [_v16_drive(i) for i in range(39, -1, -1)]
+    wall = {a["id"]: a for a in tesla._calc_achievement_wall(drives, [], [], kpk)}
+    check("v16 wall has 36 unique badges", len(wall) == 36)
+    check("v16 wall streak unlocked", wall["streak_30"]["unlocked"] and wall["streak_30"]["current"] == 40)
+    check("v16 wall progress", wall["km_1k"]["current"] == 800 and wall["km_1k"]["progress_pct"] == 80.0)
+    check("v16 wall municipality counts as province", wall["province_10"]["current"] == 1)
+    gap = [d for i, d in enumerate(drives) if i != 20]
+    wall = {a["id"]: a for a in tesla._calc_achievement_wall(gap, [], [], kpk)}
+    check("v16 wall streak broken by a day off", not wall["streak_30"]["unlocked"])
+    ny = _v16_drive(0, start_date=datetime(2025, 12, 31, 15, 50, tzinfo=timezone.utc),
+                    end_date=datetime(2025, 12, 31, 16, 20, tzinfo=timezone.utc), end_battery=1)
+    wall = {a["id"]: a for a in tesla._calc_achievement_wall([ny], [], [], kpk)}
+    check("v16 wall New Year uses local midnight",
+          wall["new_year"]["unlocked_on"] == "2026-01-01", str(wall["new_year"]))
+    check("v16 wall home at 1%", wall["home_1"]["unlocked"] and wall["arrive_5"]["unlocked"])
+    wall = tesla._calc_achievement_wall([], [], [], 0.0)
+    check("v16 wall empty history", not any(a["unlocked"] for a in wall))
+
+    # -- breakdown ---------------------------------------------------------------
+    target = tesla._prepare_energy_samples(
+        [_v16_drive(50, outside_temp_avg=-5.0, end_ideal_range_km=368.0)], kpk)[0]
+    base = tesla._prepare_energy_samples(
+        [_v16_drive(i) for i in range(20)]
+        + [_v16_drive(i + 20, outside_temp_avg=-5.0, end_ideal_range_km=368.0, end_address_id=99)
+           for i in range(20)], kpk)
+    b = tesla._calc_energy_breakdown(target, base, kpk)
+    parts = {f["factor"]: f["kwh"] for f in b["factors"]}
+    check("v16 breakdown blames the cold", b["basis"] == "same_route"
+          and abs(parts["temperature"] - 1.2) < 0.05 and abs(parts["other"]) < 0.05, str(b))
+    check("v16 breakdown parts add up", abs(sum(parts.values()) - b["difference_kwh"]) < 0.05)
+    check("v16 breakdown needs history", tesla._calc_energy_breakdown(target, base[:2], kpk) is None)
+
+    # -- charger ranking -----------------------------------------------------------
+    sess = [{"id": i, "place": "快站" if i < 3 else "慢站", "charge_energy_added": 30.0,
+             "cost": None, "duration_min": 30, "start_date": _NOW} for i in range(6)]
+    soc = ([{"charging_process_id": i, "soc": s_, "kw": 120.0} for i in range(3) for s_ in (20, 40, 60)]
+           + [{"charging_process_id": i, "soc": s_, "kw": 40.0} for i in range(3, 6) for s_ in (20, 40, 60)])
+    rank = tesla._calc_charger_ranking(soc, sess, 1)
+    check("v16 charger ranking red and black",
+          [(r["place"], r["tag"]) for r in rank] == [("快站", "红榜"), ("慢站", "黑榜")], str(rank))
+    check("v16 charger price unknown stays null", rank[0]["price_per_kwh"] is None)
+    # Arriving nearly full must not count against a charger.
+    late = tesla._calc_charger_ranking(
+        [{"charging_process_id": 0, "soc": 20, "kw": 120.0}, {"charging_process_id": 1, "soc": 85, "kw": 40.0}],
+        [{**sess[0]}, {**sess[1], "place": "晚到"}], 1)
+    check("v16 charger compared at equal SOC", len({r["speed_vs_usual_pct"] for r in late}) == 1, str(late))
+
+    # -- update impact ---------------------------------------------------------------
+    cold_s = [s_ for s_ in samples if s_["temp"] < 0]
+    warm_s = [s_ for s_ in samples if s_["temp"] > 0]
+    check("v16 update impact refuses different seasons",
+          tesla._compare_consumption(cold_s, warm_s)["verdict"] == "insufficient_data")
+    worse = [{**s_, "flat": s_["flat"] * 1.1} for s_ in warm_s]
+    c = tesla._compare_consumption(warm_s, worse)
+    check("v16 update impact detects +10%", c["change_pct"] == 10.0 and c["verdict"] == "higher", str(c))
+
+    # -- sale report -------------------------------------------------------------------
+    ret = tesla._calc_range_retention(
+        [{"end_ideal_range_km": 400, "end_battery_level": 80}] * 10
+        + [{"end_ideal_range_km": 380, "end_battery_level": 80}] * 10)
+    check("v16 range retention", ret["retention_pct"] == 95.0, str(ret))
+    check("v16 range retention needs data", tesla._calc_range_retention([]) is None)
+
+    # -- poster ------------------------------------------------------------------------
+    stops = [{"latitude": 31.2, "longitude": 121.5, "visits": 50},
+             {"latitude": 31.2005, "longitude": 121.5, "visits": 45},
+             {"latitude": 31.4, "longitude": 121.5, "visits": 60}]
+    anchors = tesla._privacy_anchors(stops, 1)
+    check("v16 poster merges addresses of one home", anchors == [(31.2, 121.5)], str(anchors))
+    for radius in (0.3, 1.0, 5.0):
+        (mlat, mlon), = tesla._mask_centres(anchors, radius)
+        check(f"v16 poster mask {radius} km still covers the address",
+              tesla._haversine_km(31.2, 121.5, mlat, mlon) <= radius * 0.51)
+    pts = [{"drive_id": 1, "lat": 31.2 + i * 0.005, "lon": 121.5} for i in range(20)]
+    masked = tesla._poster_lines(pts, [(31.2, 121.5)], 1.0)
+    check("v16 poster hides track near home",
+          all(tesla._haversine_km(31.2, 121.5, *p) >= 1.0 for ln in masked for p in ln)
+          and len(masked) == 1, str(masked)[:200])
+    png = tesla._render_poster_png(tesla._poster_segments(masked, None), "2026", "1 KM", "neon")
+    size = int.from_bytes(png[16:20], "big"), int.from_bytes(png[20:24], "big")
+    at = png.index(b"IDAT")
+    raw = zlib.decompress(png[at + 4:at + 4 + int.from_bytes(png[at - 4:at], "big")])
+    check("v16 poster is a complete PNG",
+          png[:4] == b"\x89PNG" and size == (900, 1200) and len(raw) == 901 * 1200)
+
+    # -- diary and trivia ----------------------------------------------------------------
+    d1 = _v16_drive(5, end_battery=8, end_address_id=77, end_place="海边")
+    d2 = _v16_drive(1)
+    kinds = [e["type"] for e in tesla._calc_diary_events([d1, d2], [], {20}, _NOW)]
+    check("v16 diary events", {"hungry", "new_place", "lonely", "longest_drive"} <= set(kinds), str(kinds))
+    check("v16 diary empty week", tesla._calc_diary_events([], [], set(), _NOW) == [])
+    history = [_v16_drive(i, end_place=f"P{min(i % 9, 6)}", distance=10.0 + i) for i in range(200)]
+    quiz = tesla._calc_trivia(history, [{}] * 30, random.Random(1))
+    check("v16 trivia well formed", len(quiz) >= 5 and all(
+        len(set(q["options"])) == 4 and 0 <= q["answer_index"] < 4 for q in quiz), str(quiz)[:300])
+    check("v16 trivia answer matches fact", all(
+        q["options"][q["answer_index"]].split(" ")[0] in q["fact"] for q in quiz if "多少次电" in q["question"]))
+    check("v16 trivia without drives", tesla._calc_trivia([], [], random.Random(1)) == [])
+
+    # -- MCP surface ------------------------------------------------------------------------
+    async def _surface():
+        from fastmcp import Client
+        async with Client(tesla.mcp) as c:
+            tools = {t.name: t for t in await c.list_tools()}
+            page = (await c.read_resource(tesla._VIEWER_URI))[0]
+            prompts = {p.name for p in await c.list_prompts()}
+            text = (await c.get_prompt("road_trip_check", {"destination": "杭州"})).messages[0].content.text
+            return tools, page, prompts, text
+
+    tools, page, prompts, text = asyncio.run(_surface())
+    ui = {n for n, t in tools.items() if ((t.meta or {}).get("ui") or {}).get("resourceUri") == tesla._VIEWER_URI}
+    check("v16 chart tools linked to viewer", ui == {
+        "tesla_driving_heatmap", "tesla_charging_curve", "tesla_achievement_wall", "tesla_charger_ranking"}, str(ui))
+    check("v16 viewer served as MCP App",
+          page.mime_type == "text/html;profile=mcp-app" and "http://" not in page.text.replace("http://www.w3.org", "")
+          and "https://" not in page.text)
+    check("v16 six prompts", len(prompts) == 6 and "杭州" in text, str(prompts))
+    named = {m for p in (tesla.daily_briefing(), tesla.road_trip_check("x"), tesla.weekly_review(),
+                         tesla.car_diary(), tesla.car_quiz(), tesla.explain_last_drive())
+             for m in re.findall(r"(?:tesla|get|generate)_[a-z_]+", p)}
+    check("v16 prompts only name real tools", named <= set(tools), str(named - set(tools)))
+    check("v16 instructions state the tool count", f"{len(tools)} read-only" in tesla.mcp.instructions, str(len(tools)))
+
+
 def main():
     test_unit()
+    test_v16_features()
     test_v13_features()
     test_openmeteo_weather()
     test_quality_fixes()

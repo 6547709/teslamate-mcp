@@ -120,7 +120,7 @@ Multi-arch image: **linux/amd64 + linux/arm64**. Full list in [CHANGELOG.md](CHA
 
 ## Features
 
-**58 tools** across eleven categories — multi-vehicle support via optional `car_id` parameter
+**67 tools** across twelve categories — multi-vehicle support via optional `car_id` parameter
 
 **Multi-vehicle:** All tools accept an optional `car_id` parameter to query a specific vehicle. Use `tesla_cars()` to list all registered vehicles.
 
@@ -238,6 +238,26 @@ Multi-arch image: **linux/amd64 + linux/arm64**. Full list in [CHANGELOG.md](CHA
 | `tesla_route_compare` | Compare repeated routes (seasonality, latest vs average drift) |
 | `tesla_trip_stitch` | Stitch drives separated by short stops into multi-leg trips |
 | `tesla_city_footprint` | Cities/provinces/countries visited ("lit up" footprint) |
+
+### 🚀 Trip Decisions & Fun (new)
+
+| Tool | Description |
+|------|-------------|
+| `tesla_trip_feasibility` | Can I make it: predicts arrival battery from your own consumption at similar temperature and speed, weather and elevation, and suggests a departure charge |
+| `tesla_energy_breakdown` | Where the energy went: compares a drive with your history on the same route and splits out temperature, speed and elevation |
+| `tesla_charger_ranking` | Fast-charger red/black list: power at equal battery level, plus price per kWh |
+| `tesla_update_impact` | Consumption before and after software updates at matching temperatures |
+| `generate_sale_report` | One-page condition report for selling the car, without VIN, addresses or trips |
+| `tesla_achievement_wall` | 36 badges with rarity, unlock date and progress |
+| `generate_track_poster` | Glowing PNG poster of a year's tracks, hiding the area around your two most visited places |
+| `get_car_diary_material` | Material for a diary written by the car (tsundere, sarcastic or butler) |
+| `generate_car_trivia` | Quiz built from your real data |
+
+**Prompt templates**: clients that support MCP prompts offer daily briefing, road trip check, weekly review, car diary, car quiz and "why did this drive use so much".
+
+**In-chat charts**: clients that support [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) (such as Claude web and desktop) show the heatmap, charging curve, achievement wall and charger ranking as interactive charts. Other clients get the same text output as before.
+
+> With `AMAP_API_KEY`, `tesla_trip_feasibility` uses AMAP's real route and tolls; otherwise it estimates straight-line distance × 1.3. Elevation comes from Open-Meteo and is skipped when `WEATHER_PROVIDER` is `off` or `qweather`.
 
 ### 🎨 Share Cards (new in v1.3)
 
@@ -361,6 +381,9 @@ services:
       # - TESLA_LIMIT_CHARGING_STABILITY_ROWS=5000 # tesla_charging_stability sample rows
       # - TESLA_LIMIT_ROUTE_DRIVES=1000            # tesla_route_compare drive rows
       # - TESLA_LIMIT_TRIP_STITCH=1000             # tesla_trip_stitch input drives
+      # - TESLA_LIMIT_LIFE_DRIVES=50000            # drives read by the achievement wall and similar tools
+      # - TESLA_LIMIT_ENERGY_SAMPLES=10000         # drives read by the energy model
+      # - TESLA_LIMIT_POSTER_POINTS=200000         # track poster sample points
       # - TESLA_ALERT_LOW_BATTERY_PCT=15           # tesla_alerts low battery threshold (%)
       # - TESLA_ALERT_VAMPIRE_PCT=5                # tesla_alerts single vampire drain threshold (%)
       # - TESLA_ALERT_CHARGE_STUCK_HOURS=24        # tesla_alerts unfinished charge threshold (hours)
