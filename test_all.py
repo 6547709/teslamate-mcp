@@ -231,7 +231,7 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
         return [{"trips": 0, "km": 0.0, "valid_km": 0.0, "driving_min": 0.0,
                  "range_delta_km": 0.0}]
     if "/* v13:fleet_period_charging */" in s:
-        cid = params[0] if params else None
+        cid = params[1] if len(params) > 1 else None  # params[0] is the default rate
         if cid == 1:
             return [{"sessions": 4, "charge_kwh": 200.0, "charge_cost": 120.0}]
         return [{"sessions": 0, "charge_kwh": 0.0, "charge_cost": 0.0}]
@@ -292,14 +292,15 @@ def _fake_query(sql: str, params: tuple = ()):  # noqa: C901
             ]
         return []
     if "/* v13:monthly_card_drives */" in s:
-        cid = params[1] if len(params) > 1 else None
+        cid = params[0] if params else None
         if cid == 1:
             return [{"trip_count": 20, "total_km": 600.0, "total_min": 720.0,
-                     "max_speed_kmh": 120.0, "est_kwh": 100.0}]
+                     "max_speed_kmh": 120.0, "range_delta": 700.0,
+                     "valid_km": 600.0}]
         return [{"trip_count": 0, "total_km": 0.0, "total_min": 0.0,
-                 "max_speed_kmh": 0.0, "est_kwh": 0.0}]
+                 "max_speed_kmh": 0.0, "range_delta": 0.0, "valid_km": 0.0}]
     if "/* v13:monthly_card_charging */" in s:
-        cid = params[0] if params else None
+        cid = params[1] if len(params) > 1 else None  # params[0] is the default rate
         if cid == 1:
             return [{"charge_count": 3, "total_kwh": 120.0, "total_cost": 72.0}]
         return [{"charge_count": 0, "total_kwh": 0.0, "total_cost": 0.0}]
@@ -710,12 +711,14 @@ def test_unit():
     tesla._query = lambda sql, params=(): [_high_rate_row]
     tesla._query_one = lambda sql, params=(): None
     try:
+        tesla._result_cache.clear()  # identical args now hit the cache
         out = asyncio.run(tesla.tesla_vampire_drain(days=14))
         check("v1.2.3 vampire_drain tags high-rate event as 露营模式",
               "露营模式" in out, out[:200])
         # Negative: drain=2%, hours=10 → 2 × 75/100 / 10 = 0.15 kWh/h → not camping
         _low_rate_row = dict(_high_rate_row, drain=2, hours_parked=10.0)
         tesla._query = lambda sql, params=(): [_low_rate_row]
+        tesla._result_cache.clear()  # identical args now hit the cache
         out2 = asyncio.run(tesla.tesla_vampire_drain(days=14))
         check("v1.2.3 vampire_drain does NOT tag low-rate event as 露营模式",
               "露营模式" not in out2, out2[:200])
@@ -732,6 +735,7 @@ def test_unit():
                          "hours_parked": 15.0, "hours_gap": 15.0,
                          "park_lat": 31.23, "park_lon": 121.47}
         tesla._query = lambda sql, params=(): [_boundary_row]
+        tesla._result_cache.clear()  # identical args now hit the cache
         out_b = asyncio.run(tesla.tesla_vampire_drain(days=14))
         check("v1.2.3 boundary rate (0.8 kWh/h) → camping (≥)",
               "露营模式" in out_b, out_b[:200])
@@ -739,6 +743,7 @@ def test_unit():
         _just_below = dict(_boundary_row, drain=12, hours_parked=12.0,
                            hours_gap=12.0)
         tesla._query = lambda sql, params=(): [_just_below]
+        tesla._result_cache.clear()  # identical args now hit the cache
         out_jb = asyncio.run(tesla.tesla_vampire_drain(days=14))
         check("v1.2.3 rate just below threshold (0.75 kWh/h) → NOT camping",
               "露营模式" not in out_jb, out_jb[:200])
@@ -748,6 +753,7 @@ def test_unit():
         _long_low_rate = dict(_high_rate_row, drain=20, hours_parked=168.0,
                               hours_gap=168.0)
         tesla._query = lambda sql, params=(): [_long_low_rate]
+        tesla._result_cache.clear()  # identical args now hit the cache
         out_long = asyncio.run(tesla.tesla_vampire_drain(days=14))
         check("v1.2.3 long parking (168h, 20%) with low rate → NOT camping",
               "露营模式" not in out_long, out_long[:200])
@@ -755,6 +761,7 @@ def test_unit():
         _saved_threshold = tesla.CAMPING_KWH_PER_HOUR
         tesla.CAMPING_KWH_PER_HOUR = 0
         tesla._query = lambda sql, params=(): [_high_rate_row]
+        tesla._result_cache.clear()  # identical args now hit the cache
         out3 = asyncio.run(tesla.tesla_vampire_drain(days=14))
         check("v1.2.3 camping disabled (threshold=0) → no tag",
               "露营模式" not in out3, out3[:200])
@@ -785,6 +792,7 @@ def test_unit():
     tesla._query = lambda sql, params=(): _rows
     tesla._query_one = lambda sql, params=(): None
     try:
+        tesla._result_cache.clear()  # identical args now hit the cache
         out = asyncio.run(tesla.tesla_vampire_drain(days=14))
         check("v1.2.3 vampire_drain handles multi-row + camping + weather",
               "露营模式" in out and out.count("🏕️ 露营模式") == 2, out[:200])
@@ -1365,7 +1373,7 @@ def test_v13_features():
         ("LIMIT_DRIVE_DETAIL_POINTS", 200),
         ("LIMIT_CURVE_ROWS", 2000),
         ("LIMIT_SLEEP_STATES", 2000),
-        ("LIMIT_CHARGING_STABILITY_ROWS", 5000),
+        ("LIMIT_CHARGING_STABILITY_ROWS", 30000),
         ("LIMIT_ROUTE_DRIVES", 1000),
         ("LIMIT_TRIP_STITCH", 1000),
     ]:
@@ -2244,7 +2252,7 @@ def test_v13_features():
     check("v1.3 monthly card data",
           _mcd["km"] == 600.0 and _mcd["trips"] == 20
           and _mcd["kwh"] == 120.0 and _mcd["cost"] == 72.0
-          and _mcd["wh_per_km"] == 200.0 and _mcd["score"] == 95,
+          and _mcd["wh_per_km"] == 166.7 and _mcd["score"] == 99,
           str(_mcd))
     _dc_md = asyncio.run(tesla.generate_share_card(
         card_type="drive", format="markdown", drive_id=10, car_id=1))
@@ -2533,7 +2541,7 @@ def test_v13_features():
     check("v1.3 review monthly_summary expands vampire CTEs and binds all params",
           bool(_ms_capture)
           and "{_VAMPIRE" not in _ms_sql
-          and _ms_sql.count("%s") == len(_ms_params) == 16
+          and _ms_sql.count("%s") == len(_ms_params) == 17
           and "2026-12" in _ms_out,
           f"placeholders={_ms_sql.count('%s')} params={len(_ms_params)} "
           f"literal={'{_VAMPIRE' in _ms_sql} out={_ms_out[:80]}")
@@ -3052,11 +3060,173 @@ def test_quality_fixes():
           str(_dq_ok)[:300])
 
 
+def test_review_v15_fixes():
+    """Regressions for the post-1.5.0 performance and bug review."""
+    import json as _json
+    import tempfile
+    from datetime import datetime, timedelta, timezone
+    print("\n[Layer 1e] post-1.5.0 review fixes")
+    utc = timezone.utc
+    run = asyncio.run
+    saved = {n: getattr(tesla, n) for n in (
+        "_query", "_query_one", "_utcnow", "_weather_historical",
+        "_GEOCODE_CACHE_FILE", "_geocode_write_pending",
+        "LIMIT_CHARGING_STABILITY_ROWS", "LIMIT_SLEEP_STATES")
+        if hasattr(tesla, n)}
+    calls: list[tuple[str, tuple]] = []
+
+    def use(rows):
+        """Patch the DB layer; `rows(sql)` returns the rows for a statement."""
+        def _q(sql, params=()):
+            calls.append((sql, tuple(params or ())))
+            return rows(sql)
+        calls.clear()
+        tesla._result_cache.clear()
+        tesla._query = _q
+        tesla._query_one = lambda sql, params=(): (_q(sql, params) or [None])[0]
+
+    try:
+        # Logs must not share stdout with the stdio MCP protocol.
+        check("v15 logging goes to stderr", "stream=sys.stderr" in inspect.getsource(tesla)
+              and "stream=sys.stdout" not in inspect.getsource(tesla))
+
+        # Geocode cache file survives an exit without lookups.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "geocode.json")
+            with open(path, "w") as f:
+                f.write('{"keep": 1}')
+            tesla._GEOCODE_CACHE_FILE = type(saved["_GEOCODE_CACHE_FILE"])(path)
+            tesla._geocode_write_pending = False
+            tesla._geocode_cache_flush()
+            with open(path) as f:
+                check("v15 idle geocode flush keeps the file", f.read() == '{"keep": 1}')
+
+        # Identical calls hit the cache.
+        for name in ("tesla_location_history", "tesla_state_history", "tesla_tpms_history",
+                     "tesla_vampire_drain", "tesla_sleep_quality", "tesla_charging_cost_report"):
+            use(lambda sql: [])
+            fn = getattr(tesla, name)
+            run(fn(car_id=1))
+            first = len(calls)
+            run(fn(car_id=1))
+            check(f"v15 {name} second call is cached", first > 0 and len(calls) == first,
+                  f"{first} -> {len(calls)}")
+
+        # Cancelling the first caller must not fail the others.
+        async def _cancel_leader():
+            async def slow():
+                await asyncio.sleep(0.05)
+                return "ok"
+            a = asyncio.create_task(tesla._cached_result("v15-cancel", 60, slow))
+            await asyncio.sleep(0.01)
+            b = asyncio.create_task(tesla._cached_result("v15-cancel", 60, slow))
+            await asyncio.sleep(0.01)
+            a.cancel()
+            return await b
+        check("v15 follower survives a cancelled leader", run(_cancel_leader()) == "ok")
+
+        # Weather uses the local date, and a failed lookup is not cached.
+        dates = []
+
+        async def _no_weather(lat, lon, d):
+            dates.append(d)
+            return None
+        use(lambda sql: [dict(start_date=datetime(2026, 12, 1, 23, 30), kwh=2.0, km=15.0,
+                              slat=31.0, slon=121.0, elat=31.0, elon=121.0)])
+        tesla._weather_historical = _no_weather
+        run(tesla.tesla_efficiency_by_weather(days=30, car_id=1))
+        n = len(dates)
+        check("v15 weather uses the local date", set(dates) == {"20261202"}, str(dates))
+        run(tesla.tesla_efficiency_by_weather(days=30, car_id=1))
+        check("v15 failed weather result is not cached", len(dates) > n)
+
+        # Only sessions without a cost are estimated; an explicit 0 is free.
+        win = tesla._aggregate_insight_window(
+            [], [{"start_date": "2026-01-02T00:00:00+00:00", "charge_energy_added": 10.0, "cost": c}
+                 for c in (20.0, None, 0.0)],
+            [], 0.15, datetime(2026, 1, 1, tzinfo=utc), datetime(2026, 1, 10, tzinfo=utc))
+        check("v15 partly missing charge cost is estimated per session",
+              win["charge_cost"] == round(20 + 10 * tesla.ELECTRICITY_RATE_RMB, 2)
+              and win["cost_estimated"] is True, str(win))
+
+        # Local month boundary: 2027-01-01 07:00 in UTC+8 is still December in UTC.
+        tesla._utcnow = lambda: datetime(2026, 12, 31, 23, 0, tzinfo=utc)
+        use(lambda sql: [])
+        out = run(tesla.generate_monthly_driving_report(car_id=1))
+        check("v15 default report month is local", "2026-12" in out or "2026年12" in out, out[:200])
+        tesla._result_cache.clear()
+        run(tesla.generate_monthly_driving_report(target_month="2027-1", car_id=1))
+        check("v15 current month cached 5 min under a normalised key",
+              [(v["ttl"], "2027-01" in k) for k, v in tesla._result_cache.items()] == [(300, True)],
+              str([(k, v["ttl"]) for k, v in tesla._result_cache.items()]))
+        tesla._utcnow = saved["_utcnow"]
+
+        # Hard events judge the rate, whatever the sampling interval.
+        t0 = datetime(2026, 1, 1, tzinfo=utc)
+        ev = lambda pts: tesla._hard_speed_events(
+            [(t0 + timedelta(seconds=s), v) for s, v in pts], t0)
+        check("v15 gentle start is not a hard event", ev([(0, 0), (10, 16)]) == ([], []))
+        dense = ev([(i * 0.25, 60 - i * 5) for i in range(9)])
+        check("v15 dense hard brake counted once", len(dense[0]) == 1 and not dense[1], str(dense))
+
+        # Location stays: merged per place, longest first, limited afterwards.
+        def _loc(sql):
+            if "v15:location_stays" not in sql:
+                return []
+            base = dict(stays=1, last_seen=datetime(2026, 12, 1, 0, 0))
+            return [dict(base, lat=31.0, lon=121.0, name="Home", stay_hours=5.0),
+                    dict(base, lat=31.002, lon=121.0, name="Home", stay_hours=6.0),
+                    dict(base, lat=32.0, lon=121.0, name="Office", stay_hours=8.0)]
+        tesla._cache.clear() if hasattr(tesla, "_cache") else None
+        use(_loc)
+        out = run(tesla.tesla_location_history(days=7, car_id=1))
+        check("v15 location history merges cells of one place",
+              "Home: 累计停留 11.0" in out and out.index("Home") < out.index("Office"), out)
+
+        # State history clips to the window and bounds unclosed old rows.
+        now = datetime.now(utc)
+        use(lambda sql: [
+            dict(state="asleep", start_date=now - timedelta(hours=10), end_date=None),
+            dict(state="online", start_date=now - timedelta(days=30), end_date=None)])
+        out = run(tesla.tesla_state_history(days=1, car_id=1))
+        check("v15 state history clips to the window",
+              "asleep: 10.0 hours" in out and "online: 14.0 hours" in out, out)
+
+        # Live charge sample wins only when it is newer than the position.
+        pos = {"date": datetime(2026, 1, 1, 8), "battery_level": 40}
+        newer = {"date": datetime(2026, 1, 1, 9), "battery_level": 60, "ideal_battery_range_km": 300}
+        check("v15 newer charge sample overrides position SOC",
+              tesla._overlay_charge_sample(pos, newer)["battery_level"] == 60
+              and tesla._overlay_charge_sample({**pos, "date": datetime(2026, 1, 1, 10)},
+                                               newer)["battery_level"] == 40
+              and tesla._overlay_charge_sample(pos, None) is pos)
+
+        # Truncated samples: the cut-off session is dropped and reported.
+        check("v15 stability and sleep read newest rows first",
+              "ORDER BY c.charging_process_id DESC, c.date ASC" in inspect.getsource(tesla))
+        tesla.LIMIT_SLEEP_STATES = 2
+        use(lambda sql: [
+            dict(state="asleep", start_date=now - timedelta(hours=4), end_date=now),
+            dict(state="online", start_date=now - timedelta(hours=8), end_date=now - timedelta(hours=4))])
+        res = _json.loads(run(tesla.tesla_sleep_quality(days=30, car_id=1)))
+        check("v15 capped sleep quality scores only the covered span",
+              res.get("capped") is True and "note" in res, str(res)[:300])
+
+        # Persona: a future month is refused, the current one ends now.
+        check("v15 persona rejects a future period",
+              "future" in run(tesla.get_vehicle_persona_status(year=now.year + 1, month=1, car_id=1)))
+    finally:
+        for n, v in saved.items():
+            setattr(tesla, n, v)
+        tesla._result_cache.clear()
+
+
 def main():
     test_unit()
     test_v13_features()
     test_openmeteo_weather()
     test_quality_fixes()
+    test_review_v15_fixes()
     asyncio.run(test_tools())
     asyncio.run(test_error_paths())
     test_review_fixes()
