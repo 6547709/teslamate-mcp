@@ -11,18 +11,48 @@ All notable changes are documented in this file. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### 新功能 / New features
+
+**0 项数据库改动**，工具数 58 → **67**。
+
+#### 中文
+
+- `tesla_trip_feasibility`：预测到达电量并建议出发电量，综合个人能耗、天气、海拔和高德真实路线（可选）。
+- `tesla_energy_breakdown`：解释一次行程为什么比平时多用或少用电。
+- `tesla_charger_ranking`：快充站红黑榜。
+- `tesla_update_impact`：车机升级前后的同温度能耗对比。
+- `generate_sale_report`：卖车用的车况报告，不含 VIN 和地址。
+- `tesla_achievement_wall`：36 个终身成就。
+- `generate_track_poster`：年度轨迹海报（PNG），自动隐去最常去的两个地点周边。
+- `get_car_diary_material`、`generate_car_trivia`：爱车日记和问答游戏。
+- 6 个 MCP 提示模板，以及热力图、充电曲线、成就墙、充电站红黑榜的对话内图表（MCP Apps）。
+
+#### English
+
+- `tesla_trip_feasibility`: arrival battery prediction and departure charge advice from personal consumption, weather, elevation and optional AMAP routing.
+- `tesla_energy_breakdown`: why a drive used more or less than usual.
+- `tesla_charger_ranking`: fast-charger red/black list.
+- `tesla_update_impact`: consumption before and after software updates at matching temperatures.
+- `generate_sale_report`: condition report for selling the car, without VIN or addresses.
+- `tesla_achievement_wall`: 36 lifetime badges.
+- `generate_track_poster`: PNG poster of a year's tracks, hiding the area around the two most visited places.
+- `get_car_diary_material` and `generate_car_trivia`: car diary and quiz.
+- 6 MCP prompt templates, plus in-chat charts (MCP Apps) for the heatmap, charging curve, achievement wall and charger ranking.
+
+### 修复与性能 / Fixes and performance
+
 性能与统计口径修复，**0 项数据库改动**。
 
-### 中文
+#### 中文
 
-#### ⚡ 性能
+##### ⚡ 性能
 
 - 位置历史、状态历史、胎压历史、驻车掉电、睡眠质量、充电费用报告：缓存 key 不再包含当前时间，重复调用可以命中缓存。
 - `tesla_location_history`：改为按行程间隔计算停留时间，不再扫描 `positions`；休眠期间的停车时间也会计入，同名地点合并。
 - `tesla_records_book`：海拔纪录不再对全部采样点做聚合排序。
 - 围栏查询移出事件循环；同一结果的多个等待者之一断开连接时，不再影响其他调用者。
 
-#### 🐛 修复
+##### 🐛 修复
 
 - 地理编码缓存文件在进程退出时被空数据覆盖。
 - stdio 模式下日志写入 stdout，可能干扰 MCP 协议，现改为 stderr。
@@ -34,18 +64,18 @@ All notable changes are documented in this file. The format follows [Keep a Chan
 - 急刹/急加速按速度变化率判断，不再受采样间隔影响。
 - 每日任务跳过缺失续航的行程；状态历史按查询窗口裁剪；`tesla_savings` 不同参数不再共用缓存。
 
-### English
+#### English
 
 Performance and metric fixes, **no database changes**.
 
-#### ⚡ Performance
+##### ⚡ Performance
 
 - Location, state, TPMS, vampire-drain, sleep-quality and charging-cost tools no longer put the current time in their cache keys, so repeated calls hit the cache.
 - `tesla_location_history` derives stays from the gaps between drives instead of scanning `positions`; time asleep now counts and same-name places are merged.
 - `tesla_records_book` no longer sorts every sample inside an aggregate for elevation records.
 - Geofence lookups run off the event loop; one cancelled caller no longer fails others waiting on the same result.
 
-#### 🐛 Fixed
+##### 🐛 Fixed
 
 - The geocode cache file was overwritten with empty data on exit.
 - Logs went to stdout in stdio mode, where they can corrupt the MCP stream; they now go to stderr.
