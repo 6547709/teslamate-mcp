@@ -56,7 +56,7 @@ Read tools (TeslaMate):
   tesla_software_updates  -- Firmware version history
   tesla_data_quality      -- Read-only data quality audit (unclosed records, gaps)
 
-  # Trip decisions & fun (v1.6)
+  # Trip decisions & fun (v1.5.1)
   tesla_trip_feasibility  -- Can I make it: arrival battery and departure charge
   tesla_energy_breakdown  -- Why a drive used more or less than usual
   tesla_charger_ranking   -- Fast-charger red/black list
@@ -158,7 +158,7 @@ def _get_http_client(timeout: float = 10.0) -> httpx.AsyncClient:
 # Source of truth for this release. Bump this constant when tagging a new
 # release. Overridable at runtime via env (Docker build-arg) or git describe
 # for development checkouts.
-__version__ = "1.5.0"
+__version__ = "1.5.1"
 
 
 def _detect_version() -> str:
@@ -721,7 +721,7 @@ mcp = FastMCP(
     website_url="https://github.com/6547709/teslamate-mcp",
 )
 
-# -- v1.6 In-chat charts (MCP Apps) ---------------------------------------------
+# -- v1.5.1 In-chat charts (MCP Apps) ---------------------------------------------
 # One self-contained page renders every tool that declares `app=_VIEWER_APP`.
 # It speaks the MCP Apps postMessage protocol directly (spec 2026-01-26), loads
 # nothing from the network, and reads the same JSON text the model receives, so
@@ -11781,9 +11781,9 @@ async def generate_share_card(
     return _render_share_svg(card_type, data, hide_endpoint)
 
 
-# -- v1.6 Owner Tools: shared loaders & personal energy model -------------------
+# -- v1.5.1 Owner Tools: shared loaders & personal energy model -------------------
 #
-# The v1.6 tools share one idea: predict consumption from the owner's OWN
+# The v1.5.1 tools share one idea: predict consumption from the owner's OWN
 # drives. "Ratio" below always means ideal-range km consumed per km driven, so
 # range maths works even before TESLA_CAR_PARAMS is configured; kWh figures
 # additionally need the configured kwh_per_km.
@@ -11948,7 +11948,7 @@ def _predict_ratio(samples: list[dict], temp: float | None, speed: float | None)
     return {"ratio": mean, "std": math.sqrt(var), "similar_km": total, "confidence": label}
 
 
-# -- v1.6 Trip feasibility ------------------------------------------------------
+# -- v1.5.1 Trip feasibility ------------------------------------------------------
 
 
 def _wgs84_to_gcj02(lat: float, lon: float) -> tuple[float, float]:
@@ -12262,7 +12262,7 @@ async def tesla_trip_feasibility(
     }, ensure_ascii=False, indent=2)
 
 
-# -- v1.6 Achievement wall ------------------------------------------------------
+# -- v1.5.1 Achievement wall ------------------------------------------------------
 
 
 def _reach_sum(events: list[tuple[datetime, float]], target: float) -> tuple[float, datetime | None]:
@@ -12507,7 +12507,7 @@ async def _achievement_wall_compute(cid: int, category: str | None) -> str:
     }, ensure_ascii=False, indent=2)
 
 
-# -- v1.6 Energy breakdown ------------------------------------------------------
+# -- v1.5.1 Energy breakdown ------------------------------------------------------
 
 
 def _calc_energy_breakdown(target: dict, samples: list[dict], kwh_per_km: float) -> dict | None:
@@ -12637,7 +12637,7 @@ async def _energy_breakdown_compute(cid: int, drive_id: int | None) -> str:
     }, ensure_ascii=False, indent=2)
 
 
-# -- v1.6 Fast charger ranking --------------------------------------------------
+# -- v1.5.1 Fast charger ranking --------------------------------------------------
 
 
 def _calc_charger_ranking(soc_rows: list[dict], sessions: list[dict], min_sessions: int) -> list[dict]:
@@ -12777,7 +12777,7 @@ async def _charger_ranking_compute(cid: int, days: int | None, min_sessions: int
     }, ensure_ascii=False, indent=2)
 
 
-# -- v1.6 Software update impact ------------------------------------------------
+# -- v1.5.1 Software update impact ------------------------------------------------
 
 
 def _compare_consumption(before: list[dict], after: list[dict]) -> dict:
@@ -12868,7 +12868,7 @@ async def _update_impact_compute(cid: int, limit: int, window_days: int) -> str:
     }, ensure_ascii=False, indent=2)
 
 
-# -- v1.6 Sale report -----------------------------------------------------------
+# -- v1.5.1 Sale report -----------------------------------------------------------
 
 
 def _calc_range_retention(rows: list[dict]) -> dict | None:
@@ -13012,7 +13012,7 @@ async def _sale_report_compute(cid: int, format: str) -> str:
     return "\n".join(lines + ["", f"> {data['disclaimer']}"])
 
 
-# -- v1.6 Track poster ----------------------------------------------------------
+# -- v1.5.1 Track poster ----------------------------------------------------------
 
 _POSTER_W, _POSTER_H = 900, 1200
 _POSTER_THEMES = {  # background, glow, core
@@ -13293,7 +13293,7 @@ async def _track_poster_compute(cid: int, year: int, scope: str, theme: str,
     return text, png
 
 
-# -- v1.6 Car diary -------------------------------------------------------------
+# -- v1.5.1 Car diary -------------------------------------------------------------
 
 _DIARY_VOICES = {
     "tsundere": "傲娇：嘴上嫌弃主人，其实很在意，偶尔说漏嘴。",
@@ -13410,7 +13410,7 @@ async def _car_diary_compute(cid: int, days: int, personality: str) -> str:
     }, ensure_ascii=False, indent=2)
 
 
-# -- v1.6 Trivia ----------------------------------------------------------------
+# -- v1.5.1 Trivia ----------------------------------------------------------------
 
 
 def _number_options(value: float, rng: random.Random, fmt) -> tuple[list[str], int] | None:
@@ -13518,7 +13518,7 @@ async def generate_car_trivia(count: int = 5, seed: int | None = None, car_id: i
     }, ensure_ascii=False, indent=2)
 
 
-# -- v1.6 Prompt templates ------------------------------------------------------
+# -- v1.5.1 Prompt templates ------------------------------------------------------
 # MCP clients list these as ready-made commands, so nobody has to remember tools.
 
 

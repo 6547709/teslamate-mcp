@@ -3137,7 +3137,7 @@ def test_v16_features():
     import random
     import zlib
 
-    print("\n[v1.6] Owner tools")
+    print("\n[v1.5.1] Owner tools")
     tesla._query, tesla._query_one = _fake_query, _fake_query_one
 
     # -- coordinates ---------------------------------------------------------

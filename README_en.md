@@ -23,6 +23,8 @@ A Model Context Protocol (MCP) server providing Tesla vehicle analytics through 
 > **v1.4.0 update (2026-12-19)**: weather now defaults to **free Open-Meteo** — `tesla_weather`, `tesla_efficiency_by_weather`, and trip/vampire weather display work with no API key. QWeather is still supported; `WEATHER_PROVIDER=auto|open-meteo|qweather|off` selects the provider.
 >
 > **v1.5.0 update (2026-12-19)**: adds read-only data quality audit `tesla_data_quality`; fixes annual review missing-cost estimates, charging detail query performance, monthly report efficiency basis, alerts missing multiple unclosed charges, and record book dates.
+>
+> **v1.5.1 update (2027-01-01)**: adds 9 owner tools (arrival battery prediction, energy breakdown, charger ranking, achievement wall, track poster and more), 6 prompt templates and in-chat charts; fixes caching, cost, timezone and metric issues.
 
 ### 🆕 19 new tools
 
@@ -47,7 +49,7 @@ A Model Context Protocol (MCP) server providing Tesla vehicle analytics through 
 ### 🔄 Deploy
 
 ```bash
-docker pull ghcr.io/6547709/teslamate-mcp:1.5.0   # or :latest
+docker pull ghcr.io/6547709/teslamate-mcp:1.5.1   # or :latest
 ```
 
 ---
