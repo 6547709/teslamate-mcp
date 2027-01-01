@@ -650,7 +650,8 @@ def test_structural_invariants():
 
     # _cached_result uses shield
     assert "asyncio.shield(inflight)" in src, "asyncio.shield missing in _cached_result"
-    assert "except BaseException" in src, "BaseException catch missing"
+    # fn() runs in its own task and always clears its in-flight entry
+    assert "loop.create_task(_run_and_cache(key, ttl, fn))" in src
 
     # All end_boundary consumers present
     end_boundary_count = src.count("end_boundary")

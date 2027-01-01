@@ -202,7 +202,8 @@ logging.basicConfig(
     level=logging.DEBUG if MCP_DEBUG else logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S%z",
-    stream=sys.stdout,
+    # stdout carries the MCP protocol in stdio mode, so logs must go to stderr.
+    stream=sys.stderr,
 )
 _log = logging.getLogger("teslamate-mcp")
 
@@ -698,7 +699,7 @@ LIMIT_NARRATIVE          = int(os.environ.get("TESLA_LIMIT_NARRATIVE", "500"))
 LIMIT_DRIVE_DETAIL_POINTS = int(os.environ.get("TESLA_LIMIT_DRIVE_DETAIL_POINTS", "200"))
 LIMIT_CURVE_ROWS         = int(os.environ.get("TESLA_LIMIT_CURVE_ROWS", "2000"))
 LIMIT_SLEEP_STATES       = int(os.environ.get("TESLA_LIMIT_SLEEP_STATES", "2000"))
-LIMIT_CHARGING_STABILITY_ROWS = int(os.environ.get("TESLA_LIMIT_CHARGING_STABILITY_ROWS", "5000"))
+LIMIT_CHARGING_STABILITY_ROWS = int(os.environ.get("TESLA_LIMIT_CHARGING_STABILITY_ROWS", "30000"))
 LIMIT_ROUTE_DRIVES       = int(os.environ.get("TESLA_LIMIT_ROUTE_DRIVES", "1000"))
 LIMIT_TRIP_STITCH        = int(os.environ.get("TESLA_LIMIT_TRIP_STITCH", "1000"))
 LIMIT_LIFE_DRIVES        = int(os.environ.get("TESLA_LIMIT_LIFE_DRIVES", "50000"))
@@ -1470,6 +1471,10 @@ def _geocode_cache_flush() -> None:
         _geocode_write_timer.cancel()
         _geocode_write_timer = None
     with _geocode_cache_lock:
+        if not _geocode_write_pending:
+            # Nothing was added. The cache is loaded lazily, so writing here (e.g.
+            # from atexit) would replace the file on disk with an empty dict.
+            return
         _geocode_write_pending = False
         cache_snapshot = dict(_geocode_cache)  # snapshot under lock
     # OPT-14: compact JSON (no indent) — file is never human-edited, ~40%
@@ -2002,8 +2007,28 @@ _result_cache_lock = threading.Lock()
 # REGRESSION-v1.2.4 (B2): per-key in-flight future so N concurrent cold
 # callers coalesce into a single `fn()` execution instead of all running the
 # expensive aggregate. Pattern mirrors `_qw_locid_flight_lock`.
-_result_inflight: dict[str, asyncio.Future] = {}
-_result_inflight_lock = asyncio.Lock()
+_result_inflight: dict[str, asyncio.Task] = {}
+
+
+class _UncachedResult(str):
+    """A result string that must not be cached (e.g. a transient failure)."""
+
+
+async def _run_and_cache(key: str, ttl: int, fn) -> str:
+    """Run `fn` and store its result; always clears this task's in-flight entry."""
+    try:
+        result = await fn()
+        if isinstance(result, _UncachedResult):
+            return str(result)
+        with _result_cache_lock:
+            now = time.time()
+            _result_cache[key] = {"data": result, "ts": now, "ttl": ttl}
+            _prune_cache(_result_cache, now)
+        return result
+    finally:
+        with _result_cache_lock:
+            if _result_inflight.get(key) is asyncio.current_task():
+                _result_inflight.pop(key, None)
 
 
 async def _cached_result(key: str, ttl: int, fn) -> str:
@@ -2015,58 +2040,24 @@ async def _cached_result(key: str, ttl: int, fn) -> str:
         fn:   async callable that produces the string when cache miss
 
     Single-flight: if multiple coroutines hit a cold key simultaneously, only
-    one runs `fn()`; the rest await the same future and share its result.
+    one `fn()` runs; every caller awaits the same task and shares its result.
+    BUG-G: the work runs in its own task behind a shield, so one cancelled caller
+    (e.g. a dropped HTTP client) neither aborts it nor fails the other callers.
     """
-    now = time.time()
-    # Fast path: cache hit — return immediately without touching the inflight map.
+    loop = asyncio.get_running_loop()
     with _result_cache_lock:
+        now = time.time()
         entry = _result_cache.get(key)
         if entry and now - entry["ts"] < ttl:
             _log.debug(f"[CACHE] result hit: {key} (age {now - entry['ts']:.1f}s)")
             return entry["data"]
-
-    # Slow path: cache miss. Acquire or join the per-key inflight future.
-    async with _result_inflight_lock:
         inflight = _result_inflight.get(key)
-        if inflight is None:
-            # We're the first misser — create the future and run `fn()` ourselves.
-            # asyncio.get_running_loop() is the 3.10+ safe way to get the current
-            # loop from inside a coroutine (get_event_loop is deprecated when no
-            # loop is set, and the test suite spins up fresh loops via asyncio.run).
-            inflight = asyncio.get_running_loop().create_future()
+        if inflight is None or inflight.done() or inflight.get_loop() is not loop:
+            inflight = loop.create_task(_run_and_cache(key, ttl, fn))
+            # Retrieve the exception even when every caller has gone away.
+            inflight.add_done_callback(lambda t: t.cancelled() or t.exception())
             _result_inflight[key] = inflight
-            leader = True
-        else:
-            leader = False
-
-    if leader:
-        try:
-            result = await fn()
-            with _result_cache_lock:
-                _result_cache[key] = {"data": result, "ts": time.time(), "ttl": ttl}
-                _prune_cache(_result_cache, time.time())
-            # BUG-G fix: only set_result if future is still pending (follower
-            # cancellation may have already cancelled the shared future).
-            if not inflight.done():
-                inflight.set_result(result)
-            return result
-        except BaseException as exc:  # BUG-G fix: catch CancelledError too
-            if not inflight.done():
-                try:
-                    inflight.set_exception(exc)
-                except asyncio.InvalidStateError:
-                    pass  # follower cancelled future; nothing to do
-            raise
-        finally:
-            async with _result_inflight_lock:
-                # BUG-G fix: only pop if the inflight entry still points to OUR
-                # future (avoid overwriting a future created by a later call).
-                if _result_inflight.get(key) is inflight:
-                    _result_inflight.pop(key, None)
-    else:
-        # BUG-G fix: shield so follower cancellation does not propagate to the
-        # shared future and break other waiters.
-        return await asyncio.shield(inflight)
+    return await asyncio.shield(inflight)
 
 
 def _find_nearby_geofence(lat: float, lon: float) -> str | None:
@@ -2139,6 +2130,57 @@ def _format_cost(kwh: float) -> str:
     if USE_METRIC_UNITS:
         return f"RMB{round(kwh * ELECTRICITY_RATE_RMB, 2)}"
     return f"${round(kwh * ELECTRICITY_RATE, 2)}"
+
+
+def _default_electricity_rate() -> float:
+    """Default price per kWh in the currency the current unit mode displays."""
+    return ELECTRICITY_RATE_RMB if USE_METRIC_UNITS else ELECTRICITY_RATE
+
+
+async def _live_charge_sample(car_id: int) -> dict | None:
+    """Newest `charges` sample of the charge in progress, or None.
+
+    Charge telemetry goes to `charges`; `positions` may not advance and
+    `charging_processes.charge_energy_added` may stay NULL until the session
+    completes. Sessions open for over 48h are treated as abandoned records.
+    """
+    try:
+        return await _query_one_async(
+            """
+            /* v15:live_charge_sample */
+            SELECT c.date, c.battery_level, c.ideal_battery_range_km,
+                   c.charge_energy_added
+            FROM (
+                SELECT id FROM charging_processes
+                WHERE car_id = %s AND end_date IS NULL AND start_date > %s
+                ORDER BY start_date DESC LIMIT 1
+            ) cp
+            JOIN charges c ON c.charging_process_id = cp.id
+            ORDER BY c.date DESC
+            LIMIT 1
+            """,
+            (car_id, (_utcnow() - timedelta(hours=48)).isoformat()),
+        )
+    except psycopg2.Error as exc:
+        if getattr(exc, "pgcode", None) in ("42P01", "42703"):
+            return None
+        raise
+
+
+def _overlay_charge_sample(row: dict, sample: dict | None, date_key: str = "date") -> dict:
+    """Return `row` with battery/range/time from `sample` when the sample is newer."""
+    sample_dt = _coerce_dt(sample.get("date")) if sample else None
+    if sample_dt is None or sample.get("battery_level") is None:
+        return row
+    row_dt = _coerce_dt(row.get(date_key))
+    if row_dt is not None and row_dt >= sample_dt:
+        return row
+    return {
+        **row,
+        "battery_level": sample["battery_level"],
+        "ideal_battery_range_km": sample.get("ideal_battery_range_km"),
+        date_key: sample["date"],
+    }
 
 
 # -- TeslaMate Read Tools ------------------------------------------------------
@@ -2287,11 +2329,17 @@ async def tesla_status(car_id: int | None = None) -> str:
     if not combined:
         return "No vehicle data found. Is TeslaMate running?"
 
+    charge_sample = (
+        await _live_charge_sample(effective_car_id)
+        if combined.get("charge_start") and combined.get("charge_end") is None else None
+    )
+    combined = _overlay_charge_sample(combined, charge_sample, "pos_date")
+
     # Geofence lookup (lightweight — geofences table is tiny)
     geofence = None
     lat, lon = combined.get("latitude"), combined.get("longitude")
     if lat and lon:
-        gf_name = _find_nearby_geofence(lat, lon)
+        gf_name = await asyncio.to_thread(_find_nearby_geofence, lat, lon)
         if gf_name:
             geofence = {"name": gf_name}
 
@@ -2330,7 +2378,7 @@ async def tesla_status(car_id: int | None = None) -> str:
     _state_charging = (combined.get("vehicle_state") or "").lower() == "charging"
     is_charging = _recent_open_session or _state_charging
     if is_charging:
-        kwh = combined.get("charge_energy_added") or 0
+        kwh = (charge_sample or combined).get("charge_energy_added") or 0
         lines.append(f"Charging: Yes ({kwh:.1f} kWh added so far)")
     else:
         lines.append("Charging: Not charging")
@@ -2904,10 +2952,9 @@ async def _driving_score_compute(effective_car_id, period, days, n, year, month,
         for r in all_rows:
             sd = r.get("start_date")
             if sd:
-                if hasattr(sd, 'astimezone'):
-                    local_dt = sd.astimezone(USER_TZ)
-                else:
-                    local_dt = sd
+                # DB timestamps are naive UTC; astimezone() on a naive value would
+                # read them in the host's timezone instead.
+                local_dt = _coerce_dt(sd).astimezone(USER_TZ)
                 monthly_rows[local_dt.month].append(r)
 
         outputs = []
@@ -3407,7 +3454,7 @@ async def tesla_efficiency(days: int = 90, start_date: str | None = None, end_da
         SELECT d.week, d.total_km, d.total_kwh AS estimated_kwh, d.total_min, d.trips, d.avg_temp,
                COALESCE(c.charged_kwh, 0) AS charged_kwh
         FROM (
-            SELECT date_trunc('week', start_date) AS week,
+            SELECT date_trunc('week', start_date AT TIME ZONE 'UTC' AT TIME ZONE %s) AS week,
                    SUM(distance) AS total_km,
                    SUM(GREATEST(start_ideal_range_km - end_ideal_range_km, 0)
                        * %s) FILTER (WHERE start_ideal_range_km IS NOT NULL AND end_ideal_range_km IS NOT NULL) AS total_kwh,
@@ -3416,20 +3463,20 @@ async def tesla_efficiency(days: int = 90, start_date: str | None = None, end_da
                    AVG(outside_temp_avg) AS avg_temp
             FROM drives
             WHERE car_id = %s AND start_date >= %s AND (start_date < %s OR %s IS NULL) AND distance > 0
-            GROUP BY date_trunc('week', start_date)
+            GROUP BY 1
         ) d
         LEFT JOIN (
-            SELECT date_trunc('week', start_date) AS week,
+            SELECT date_trunc('week', start_date AT TIME ZONE 'UTC' AT TIME ZONE %s) AS week,
                    SUM(charge_energy_added) AS charged_kwh
             FROM charging_processes
             WHERE car_id = %s AND end_date IS NOT NULL
               AND start_date >= %s AND (start_date < %s OR %s IS NULL)
-            GROUP BY date_trunc('week', start_date)
+            GROUP BY 1
         ) c ON d.week = c.week
         ORDER BY d.week DESC
     """,
-        (_get_car_config(effective_car_id)["kwh_per_km"], effective_car_id, cutoff, end_boundary, end_boundary,
-         effective_car_id, cutoff, end_boundary, end_boundary),
+        (TIMEZONE, _get_car_config(effective_car_id)["kwh_per_km"], effective_car_id, cutoff, end_boundary, end_boundary,
+         TIMEZONE, effective_car_id, cutoff, end_boundary, end_boundary),
     )
 
     date_range = f"{start_date or 'last ' + str(days) + ' days'} to {end_date or 'today'}"
@@ -3465,9 +3512,10 @@ async def tesla_efficiency(days: int = 90, start_date: str | None = None, end_da
 
 @mcp.tool()
 async def tesla_location_history(days: int = 7, start_date: str | None = None, end_date: str | None = None, car_id: int | None = None) -> str:
-    """Where the car has been -- top locations by time spent.
+    """Where the car has been -- top locations by time parked.
 
-    Groups positions by proximity and shows time at each cluster.
+    A stay runs from the end of one drive to the start of the next, so time
+    asleep counts. Nearby parking spots are merged.
 
     Args:
         days: Number of days to look back (default: 7)
@@ -3484,11 +3532,11 @@ async def tesla_location_history(days: int = 7, start_date: str | None = None, e
     except ValueError as e:
         return f"❌ {e}"
 
-    # OPT-3: cache 30min — location clustering is expensive (window + group by).
+    # OPT-3: cache 30min — stays change only when the car moves.
     return await _cached_result(
-        _vkey("loc_hist", effective_car_id, days,
-              date_from_dt.isoformat() if date_from_dt else None,
-              date_to_dt.isoformat() if date_to_dt else None),
+        # Key on the caller's arguments: the resolved bounds contain "now" and
+        # would make every key unique.
+        _vkey("loc_hist", effective_car_id, days, start_date, end_date),
         ttl=1800,
         fn=lambda: _location_history_compute(
             effective_car_id, days, date_from_dt, date_to_dt,
@@ -3498,74 +3546,82 @@ async def tesla_location_history(days: int = 7, start_date: str | None = None, e
 
 async def _location_history_compute(effective_car_id, days, date_from_dt, date_to_dt,
                                     start_date, end_date):
-    cutoff = date_from_dt.isoformat() if date_from_dt else _cutoff_from_days(days).isoformat()
-    end_boundary = date_to_dt.isoformat() if date_to_dt else None
+    now = _utcnow()
+    window_start = date_from_dt or _cutoff_from_days(days)
+    window_end = min(date_to_dt or now, now)
+    start_iso, end_iso = window_start.isoformat(), window_end.isoformat()
 
+    # BUG-F: report time parked, not the span between first and last visit.
+    # TeslaMate logs no positions while the car sleeps, so summing gaps between
+    # positions misses most parked time. Derive stays from drives instead; this
+    # also avoids scanning the huge positions table.
     rows = await _query_async(
-        f"""
-        WITH clustered AS (
-            SELECT
-                FLOOR(latitude / 0.002) * 0.002 AS lat,
-                FLOOR(longitude / 0.002) * 0.002 AS lon,
-                date,
-                LAG(date) OVER (PARTITION BY car_id ORDER BY date) AS prev_date,
-                LAG(FLOOR(latitude / 0.002) * 0.002) OVER (PARTITION BY car_id ORDER BY date) AS prev_lat,
-                LAG(FLOOR(longitude / 0.002) * 0.002) OVER (PARTITION BY car_id ORDER BY date) AS prev_lon
-            FROM positions
-            WHERE car_id = %s AND date >= %s AND (date < %s OR %s IS NULL)
+        """
+        /* v15:location_stays */
+        WITH ordered AS (
+            SELECT d.end_date AS arrived,
+                   LEAD(d.start_date) OVER (ORDER BY d.start_date) AS departed,
+                   d.end_position_id,
+                   COALESCE(gf.name, a.display_name) AS name
+            FROM drives d
+            LEFT JOIN geofences gf ON gf.id = d.end_geofence_id
+            LEFT JOIN addresses a ON a.id = d.end_address_id
+            WHERE d.car_id = %s AND d.start_date < %s
+              -- a drive in progress ends the last stay; old unclosed ones are noise
+              AND (d.end_date IS NOT NULL OR d.start_date >= %s)
         ),
-        gaps AS (
-            SELECT
-                lat, lon, date,
-                prev_date,
-                CASE
-                    WHEN prev_lat IS NULL OR prev_lat <> lat OR prev_lon <> lon THEN NULL
-                    WHEN EXTRACT(EPOCH FROM (date - prev_date)) <= 1800 THEN EXTRACT(EPOCH FROM (date - prev_date))
-                    ELSE NULL
-                END AS stay_seconds
-            FROM clustered
+        stays AS (
+            SELECT o.name, p.latitude, p.longitude,
+                   GREATEST(o.arrived, %s::timestamp) AS stay_start,
+                   LEAST(COALESCE(o.departed, %s::timestamp), %s::timestamp) AS stay_end
+            FROM ordered o
+            LEFT JOIN positions p ON p.id = o.end_position_id
+            WHERE o.arrived IS NOT NULL
         )
-        SELECT
-            lat,
-            lon,
-            COUNT(*) AS position_count,
-            COALESCE(SUM(stay_seconds), 0) / 3600.0 AS total_stay_hours,
-            MIN(date) AS first_seen,
-            MAX(date) AS last_seen
-        FROM gaps
-        GROUP BY lat, lon
-        ORDER BY total_stay_hours DESC, position_count DESC
-        {_limit_sql(LIMIT_LOCATION_HISTORY)}
-    """,
-        (effective_car_id, cutoff, end_boundary, end_boundary),
+        SELECT AVG(latitude) AS lat,
+               AVG(longitude) AS lon,
+               MODE() WITHIN GROUP (ORDER BY name) AS name,
+               COUNT(*) AS stays,
+               SUM(EXTRACT(EPOCH FROM (stay_end - stay_start))) / 3600.0 AS stay_hours,
+               MAX(stay_end) AS last_seen
+        FROM stays
+        WHERE stay_end > stay_start
+        GROUP BY FLOOR(latitude / 0.002), FLOOR(longitude / 0.002)
+        """,
+        (effective_car_id, end_iso, (now - timedelta(hours=24)).isoformat(),
+         start_iso, end_iso, end_iso),
     )
 
     date_range = f"{start_date or 'last ' + str(days) + ' days'} to {end_date or 'today'}"
     if not rows:
         return f"No location data ({date_range})."
 
-    geofences = await _cached_query_async(_vkey("geofences_all"),
-        "SELECT name, latitude, longitude, radius FROM geofences", ttl=3600)
-
-    lines = [f"**Location History** ({date_range})\n"]
+    # Merge grid cells that resolve to the same place (GPS drift across a cell edge).
+    places: dict[str, dict] = {}
     for r in rows:
-        lat = float(r.get("lat", 0))
-        lon = float(r.get("lon", 0))
-        count = r.get("position_count", 0)
-        stay_h = r.get("total_stay_hours") or 0  # BUG-F: was span_hours (max - min)
-        last = str(r.get("last_seen", ""))[:16]
+        lat, lon = r.get("lat"), r.get("lon")
+        name = None
+        if lat is not None and lon is not None:
+            name = await asyncio.to_thread(_find_nearby_geofence, float(lat), float(lon))
+        name = name or r.get("name")
+        if not name:
+            name = f"{lat:.4f}, {lon:.4f}" if lat is not None and lon is not None else "Unknown"
+        place = places.setdefault(name, {"hours": 0.0, "stays": 0, "last_seen": None})
+        place["hours"] += float(r.get("stay_hours") or 0)
+        place["stays"] += int(r.get("stays") or 0)
+        seen = _coerce_dt(r.get("last_seen"))
+        if seen and (place["last_seen"] is None or seen > place["last_seen"]):
+            place["last_seen"] = seen
 
-        loc = f"{lat}, {lon}"
-        for gf in geofences:
-            dlat = abs(gf["latitude"] - lat)
-            dlon = abs(gf["longitude"] - lon)
-            if dlat < 0.005 and dlon < 0.005:
-                loc = gf["name"]
-                break
-
-        # BUG-F: total_stay_hours now correctly sums intra-cluster gaps
-        # (not max-min span, which inflated multi-day "presence" into huge numbers)
-        lines.append(f"- {loc}: 累计停留 {stay_h:.1f} 小时 ({count} 采样点, last seen {last})")
+    ranked = sorted(places.items(), key=lambda kv: -kv[1]["hours"])
+    if LIMIT_LOCATION_HISTORY >= 0:
+        ranked = ranked[:LIMIT_LOCATION_HISTORY]
+    lines = [f"**Location History** ({date_range})\n"]
+    for name, place in ranked:
+        lines.append(
+            f"- {name}: 累计停留 {place['hours']:.1f} 小时 "
+            f"({place['stays']} 次停留, last seen {_format_dt(place['last_seen'])})"
+        )
 
     return "\n".join(lines)
 
@@ -3593,9 +3649,9 @@ async def tesla_state_history(days: int = 7, start_date: str | None = None, end_
 
     # OPT-3: cache 10min — state history is slow-moving, callers may re-ask.
     return await _cached_result(
-        _vkey("state_hist", effective_car_id, days,
-              date_from_dt.isoformat() if date_from_dt else None,
-              date_to_dt.isoformat() if date_to_dt else None),
+        # Key on the caller's arguments: the resolved bounds contain "now" and
+        # would make every key unique.
+        _vkey("state_hist", effective_car_id, days, start_date, end_date),
         ttl=600,
         fn=lambda: _state_history_compute(
             effective_car_id, days, date_from_dt, date_to_dt,
@@ -3611,7 +3667,8 @@ async def _state_history_compute(effective_car_id, days, date_from_dt, date_to_d
         f"""
         SELECT state, start_date, end_date
         FROM states
-        WHERE car_id = %s AND start_date >= %s AND (start_date < %s OR %s IS NULL)
+        WHERE car_id = %s AND (end_date > %s OR end_date IS NULL)
+          AND (start_date < %s OR %s IS NULL)
         ORDER BY start_date DESC
         {_limit_sql(LIMIT_STATE_HISTORY)}
     """,
@@ -3624,21 +3681,22 @@ async def _state_history_compute(effective_car_id, days, date_from_dt, date_to_d
 
     lines = [f"**State History** ({date_range}, {len(rows)} transitions)\n"]
 
+    # Clip each state to the window; states that began before it still count.
+    window_start = date_from_dt or _cutoff_from_days(days)
+    window_end = min(date_to_dt or _utcnow(), _utcnow())
     totals: dict[str, float] = {}
-    for r in rows:
+    newer_start = None
+    for r in rows:  # newest first
         st = r.get("state", "unknown")
-        start = r.get("start_date")
-        end = r.get("end_date")
-        if end is None:
-            end = _utcnow()
-        # Ensure both datetimes are timezone-aware before subtraction
-        if start and start.tzinfo is None:
-            start = start.replace(tzinfo=timezone.utc)
-        if end and end.tzinfo is None:
-            end = end.replace(tzinfo=timezone.utc)
-        if start:
-            dur_h = (end - start).total_seconds() / 3600
-            totals[st] = totals.get(st, 0) + dur_h
+        start = _coerce_dt(r.get("start_date"))
+        if start is None:
+            continue
+        # An unclosed record is over once a newer state has begun.
+        end = _coerce_dt(r.get("end_date")) or newer_start or window_end
+        newer_start = start
+        dur_s = (min(end, window_end) - max(start, window_start)).total_seconds()
+        if dur_s > 0:
+            totals[st] = totals.get(st, 0) + dur_s / 3600
 
     for st, hours in sorted(totals.items(), key=lambda x: -x[1]):
         lines.append(f"- {st}: {hours:.1f} hours")
@@ -3764,6 +3822,12 @@ async def tesla_live(car_id: int | None = None) -> str:
     if not combined:
         return "No position data found. Is TeslaMate running?"
 
+    charge_sample = (
+        await _live_charge_sample(effective_car_id)
+        if combined.get("charge_start") and combined.get("charge_end") is None else None
+    )
+    combined = _overlay_charge_sample(combined, charge_sample)
+
     vehicle_name = (car.get("name") or car.get("model") or "Tesla") if car else "Tesla"
     lines = [f"**{vehicle_name}** (TeslaMate polled)\n"]
 
@@ -3784,17 +3848,17 @@ async def tesla_live(car_id: int | None = None) -> str:
     else:
         lines.append("Battery: N/A")
 
-    # Charging state (要求 end_date 空 AND start_date 在 24h 内)
+    # Charging state (要求 end_date 空 AND start_date 在 48h 内，与 tesla_status 一致)
     charge_start_dt = combined.get("charge_start")
     if charge_start_dt and charge_start_dt.tzinfo is None:
         charge_start_dt = charge_start_dt.replace(tzinfo=timezone.utc)
     is_charging = (
         combined.get("charge_end") is None
         and charge_start_dt is not None
-        and (_utcnow() - charge_start_dt).total_seconds() < 86400
+        and (_utcnow() - charge_start_dt).total_seconds() < 172800
     )
     if is_charging:
-        added = combined.get("charge_energy_added") or 0
+        added = (charge_sample or combined).get("charge_energy_added") or 0
         lines.append(f"Charging: Yes (added {added:.1f} kWh)")
     else:
         lines.append("Charging: Not charging")
@@ -3841,7 +3905,7 @@ async def tesla_live(car_id: int | None = None) -> str:
     if lat and lon:
         lines.append(f"Location: {lat:.5f}, {lon:.5f}")
         try:
-            gf_name = _find_nearby_geofence(lat, lon)
+            gf_name = await asyncio.to_thread(_find_nearby_geofence, lat, lon)
             if gf_name:
                 lines.append(f"  Near: {gf_name}")
         except (psycopg2.Error, ValueError, KeyError, AttributeError):
@@ -3902,7 +3966,7 @@ async def tesla_savings(
 
     # PERF: cache 10min — savings are aggregated across lifetime/month, slow-changing.
     return await _cached_result(
-        _vkey("sv", effective_car_id, _gas, _mpg),
+        _vkey("sv", effective_car_id, gas_price, mpg_equivalent),
         ttl=600,
         fn=lambda: _savings_compute(effective_car_id, _gas, _mpg, gas_price, mpg_equivalent),
     )
@@ -4174,12 +4238,13 @@ async def tesla_trip_cost(
                 _geocode_cache_put(destination, dest_lat, dest_lon, dest_name)
 
     pos = await _query_one_async("""
-        SELECT latitude, longitude, battery_level
+        SELECT date, latitude, longitude, battery_level
         FROM positions WHERE car_id = %s
         ORDER BY id DESC LIMIT 1
     """, (effective_car_id,))
     if not pos:
         return "No current position data."
+    pos = _overlay_charge_sample(pos, await _live_charge_sample(effective_car_id))
     # #8: lat/lon can be NULL when the vehicle is asleep — guard against math.radians(None)
     if pos.get("latitude") is None or pos.get("longitude") is None:
         return "Current position has no GPS coordinates (vehicle may be asleep)."
@@ -4596,7 +4661,9 @@ async def _efficiency_by_weather_compute(effective_car_id: int, days: int) -> st
                 sd = datetime.fromisoformat(sd)
             except ValueError:
                 continue
-        date_str = sd.strftime("%Y%m%d")
+        # Weather APIs take the local calendar date; a UTC date puts every
+        # drive before 08:00 in UTC+8 on the previous day.
+        date_str = _coerce_dt(sd).astimezone(USER_TZ).strftime("%Y%m%d")
         prepped.append({"r": r, "mlat": mlat, "mlon": mlon, "date_str": date_str})
 
     # Dedupe historical calls by (grid, date) and fire in parallel.
@@ -4632,7 +4699,7 @@ async def _efficiency_by_weather_compute(effective_car_id: int, days: int) -> st
         agg["kwh"] += float(p["r"].get("kwh") or 0)
 
     if not buckets:
-        return (
+        return _UncachedResult(
             "Could not back-fill weather for the sampled drives "
             "(no historical match or API limit). Try a shorter period."
         )
@@ -4967,7 +5034,8 @@ async def _monthly_report_compute(effective_car_id: int, year: int, month: int) 
     charge_row = await _query_one_async(
         """
         SELECT
-            COALESCE(SUM(cost) FILTER (WHERE start_date >= %s AND start_date < %s), 0)                  AS cur_cost,
+            COALESCE(SUM(COALESCE(cost, COALESCE(charge_energy_added, 0) * %s)) FILTER (WHERE start_date >= %s AND start_date < %s), 0) AS cur_cost,
+            COUNT(*) FILTER (WHERE cost IS NULL AND charge_energy_added > 0 AND start_date >= %s AND start_date < %s)               AS cur_cost_missing,
             COALESCE(SUM(charge_energy_added) FILTER (WHERE start_date >= %s AND start_date < %s), 0)   AS cur_charge_kwh,
             COALESCE(SUM(charge_energy_added) FILTER (WHERE start_date >= %s AND start_date < %s), 0)   AS prev_charge_kwh
         FROM charging_processes
@@ -4975,7 +5043,9 @@ async def _monthly_report_compute(effective_car_id: int, year: int, month: int) 
           AND start_date >= %s AND start_date < %s
         """,
         (
+            _default_electricity_rate(),
             start.isoformat(), next_start.isoformat(),       # cur_cost
+            start.isoformat(), next_start.isoformat(),       # cur_cost_missing
             start.isoformat(), next_start.isoformat(),       # cur_charge_kwh
             prev_start.isoformat(), start.isoformat(),       # prev_charge_kwh
             effective_car_id,
@@ -4984,6 +5054,7 @@ async def _monthly_report_compute(effective_car_id: int, year: int, month: int) 
     )
     charge_row = charge_row or {}
     total_cost    = charge_row.get("cur_cost") or 0
+    cost_note     = " (含估算)" if charge_row.get("cur_cost_missing") else ""
     charge_kwh    = charge_row.get("cur_charge_kwh") or 0
     prev_charge_kwh = charge_row.get("prev_charge_kwh") or 0
 
@@ -5034,7 +5105,7 @@ async def _monthly_report_compute(effective_car_id: int, year: int, month: int) 
         lines.append(f"Vampire drain (停车耗电, parked): {vampire_kwh:.1f} kWh")
         # Wh/km uses ONLY driving kWh — charging losses & vampire drain excluded
         lines.append(f"Avg efficiency (driving): {_format_efficiency(drive_kwh, km)}")
-        lines.append(f"Charging cost: RMB{total_cost:.2f}" if total_cost else "Charging cost: N/A")
+        lines.append(f"Charging cost: RMB{total_cost:.2f}{cost_note}" if total_cost else "Charging cost: N/A")
         lines.append(f"Time driving: {minutes} min")
     else:
         mi = round(km * 0.621371)
@@ -5049,7 +5120,7 @@ async def _monthly_report_compute(effective_car_id: int, year: int, month: int) 
         lines.append(f"Charging energy (sessions): {charge_kwh:.1f} kWh")
         lines.append(f"Vampire drain (parked): {vampire_kwh:.1f} kWh")
         lines.append(f"Avg efficiency (driving): {wh_mi} Wh/mi")
-        lines.append(f"Charging cost: ${total_cost:.2f}" if total_cost else "Charging cost: N/A")
+        lines.append(f"Charging cost: ${total_cost:.2f}{cost_note}" if total_cost else "Charging cost: N/A")
         lines.append(f"Time driving: {minutes} min")
 
     if prev_km > 0:
@@ -5163,9 +5234,9 @@ async def tesla_tpms_history(days: int = 30, start_date: str | None = None, end_
 
     # OPT-3: cache 30min — TPMS bucket aggregation is moderate cost.
     return await _cached_result(
-        _vkey("tpms_hist", effective_car_id, days,
-              date_from_dt.isoformat() if date_from_dt else None,
-              date_to_dt.isoformat() if date_to_dt else None),
+        # Key on the caller's arguments: the resolved bounds contain "now" and
+        # would make every key unique.
+        _vkey("tpms_hist", effective_car_id, days, start_date, end_date),
         ttl=1800,
         fn=lambda: _tpms_history_compute(
             effective_car_id, days, date_from_dt, date_to_dt,
@@ -5287,7 +5358,8 @@ async def tesla_monthly_summary(months: int = 6, car_id: int | None = None) -> s
         charging_m AS (
             SELECT date_trunc('month', start_date AT TIME ZONE 'UTC' AT TIME ZONE %s) AS month,
                    SUM(charge_energy_added) AS charge_kwh,
-                   SUM(cost) AS total_cost
+                   SUM(COALESCE(cost, COALESCE(charge_energy_added, 0) * %s)) AS total_cost,
+                   COUNT(*) FILTER (WHERE cost IS NULL AND charge_energy_added > 0) AS cost_missing
             FROM charging_processes
             WHERE car_id = %s AND end_date IS NOT NULL
             GROUP BY date_trunc('month', start_date AT TIME ZONE 'UTC' AT TIME ZONE %s)
@@ -5305,7 +5377,8 @@ async def tesla_monthly_summary(months: int = 6, car_id: int | None = None) -> s
                d.drive_kwh,
                COALESCE(c.charge_kwh, 0) AS charge_kwh,
                COALESCE(v.vampire_pct_sum, 0) * %s AS vampire_kwh,
-               COALESCE(c.total_cost, 0) AS total_cost
+               COALESCE(c.total_cost, 0) AS total_cost,
+               COALESCE(c.cost_missing, 0) AS cost_missing
         FROM drives_m d
         LEFT JOIN charging_m c ON d.month = c.month
         LEFT JOIN vampire_m v ON d.month = v.month
@@ -5319,7 +5392,7 @@ async def tesla_monthly_summary(months: int = 6, car_id: int | None = None) -> s
         # `datetime(..., tzinfo=USER_TZ).astimezone(timezone.utc)`; tesla_monthly_summary
         # was the odd one out because it groups server-side.
         (str(USER_TZ), kwh_per_km, effective_car_id, str(USER_TZ),
-         str(USER_TZ), effective_car_id, str(USER_TZ),
+         str(USER_TZ), _default_electricity_rate(), effective_car_id, str(USER_TZ),
          effective_car_id, effective_car_id, effective_car_id,
          str(USER_TZ), VAMPIRE_MIN_HOURS, VAMPIRE_MAX_HOURS, str(USER_TZ),
          pct_to_kwh,
@@ -5355,6 +5428,8 @@ async def tesla_monthly_summary(months: int = 6, car_id: int | None = None) -> s
             # losses and vampire drain contamination.
             eff_str = _format_efficiency(drive_kwh, km) if km > 0 else "N/A"
             cost_str = f"RMB{total_cost:.2f}" if total_cost else "N/A"
+            if total_cost and r.get("cost_missing"):
+                cost_str += "*"
             lines.append(
                 f"{month:<10} {trips:>5} {km:>9,.0f} "
                 f"{drive_kwh:>10.1f} {charge_kwh:>11.1f} {vampire_kwh:>12.1f} "
@@ -5385,11 +5460,16 @@ async def tesla_monthly_summary(months: int = 6, car_id: int | None = None) -> s
             total_cost = r.get("total_cost") or 0
             wh_mi = round(drive_kwh * 1000 / mi) if mi > 0 else 0
             cost_str = f"${total_cost:.2f}" if total_cost else "N/A"
+            if total_cost and r.get("cost_missing"):
+                cost_str += "*"
             lines.append(
                 f"{month:<10} {trips:>5} {mi:>9,} "
                 f"{drive_kwh:>10.1f} {charge_kwh:>11.1f} {vampire_kwh:>12.1f} "
                 f"{wh_mi:>7} {cost_str:>10}"
             )
+
+    if any(r.get("cost_missing") for r in rows):
+        lines.append("\n*费用带 * 的月份含估算：缺少费用的充电按默认电价计算。")
 
     return "\n".join(lines)
 
@@ -5427,9 +5507,9 @@ async def tesla_vampire_drain(days: int = 14, start_date: str | None = None, end
     # OPT-3: cache 10min — vampire drain is heavy (LEAD/CTE across drives×positions×charges)
     # + optional QWeather fan-out. Result is immutable once the period closes.
     return await _cached_result(
-        _vkey("vampire", effective_car_id, days,
-              date_from_dt.isoformat() if date_from_dt else None,
-              date_to_dt.isoformat() if date_to_dt else None),
+        # Key on the caller's arguments: the resolved bounds contain "now" and
+        # would make every key unique.
+        _vkey("vampire", effective_car_id, days, start_date, end_date),
         ttl=600,
         fn=lambda: _vampire_drain_compute(
             effective_car_id, days, date_from_dt, date_to_dt,
@@ -5643,11 +5723,12 @@ async def _eco_savings_compute(effective_car_id, days, icev_mpg, gas_price, elec
     charge_rows = await _query_async(
         """
         SELECT COALESCE(SUM(charge_energy_added), 0) AS total_kwh,
-               COALESCE(SUM(cost), 0) AS total_cost
+               COALESCE(SUM(COALESCE(cost, COALESCE(charge_energy_added, 0) * %s)), 0) AS total_cost,
+               COUNT(*) FILTER (WHERE cost IS NULL AND charge_energy_added > 0) AS cost_missing
         FROM charging_processes
         WHERE car_id = %s AND start_date >= %s AND end_date IS NOT NULL
         """,
-        (effective_car_id, cutoff,),
+        (electricity_price, effective_car_id, cutoff,),
     )
     charge_row = charge_rows[0] if charge_rows else {}
     total_kwh = charge_row.get("total_kwh", 0.0) or 0.0
@@ -5668,9 +5749,12 @@ async def _eco_savings_compute(effective_car_id, days, icev_mpg, gas_price, elec
         total_kwh = (est or {}).get("total_kwh") or 0.0
         kwh_estimated = True
 
-    # Fallback: use energy * electricity_price if cost not recorded
-    if total_cost == 0 and total_kwh > 0:
+    # Sessions without a recorded cost are priced in SQL; here only the case of
+    # no charging sessions at all is left. A recorded cost of 0 (free) stays 0.
+    cost_estimated = bool(charge_row.get("cost_missing"))
+    if kwh_estimated:
         actual_electricity_cost = round(total_kwh * electricity_price, 2)
+        cost_estimated = True
     else:
         actual_electricity_cost = round(total_cost, 2)
 
@@ -5693,6 +5777,7 @@ async def _eco_savings_compute(effective_car_id, days, icev_mpg, gas_price, elec
         "total_charged_kwh": round(total_kwh, 1),
         "kwh_source": "estimated_from_ideal_range" if kwh_estimated else "charging_processes",
         "electricity_cost_actual": actual_electricity_cost,
+        "cost_estimated": cost_estimated,
         "icev": {
             "icev_mpg_L_per_100km": icev_mpg,
             "gas_price_RMB_per_liter": gas_price,
@@ -5870,6 +5955,9 @@ async def get_vehicle_persona_status(
     if days_lookback is not None and (days_lookback <= 0 or days_lookback > MAX_LOOKBACK_DAYS):
         return f"❌ days_lookback must be between 1 and {MAX_LOOKBACK_DAYS}"
 
+    if days_lookback is None:
+        days_lookback = 7
+
     # Determine query period
     period_str = None
     if year is not None and month is not None:
@@ -5893,6 +5981,14 @@ async def get_vehicle_persona_status(
         end = _utcnow()  # BUG-E fix: persona must also scope to "now" in days_lookback mode
         period_str = None  # use days in result
         total_period_hours = days_lookback * 24.0
+
+    # A month/year still in progress only has data up to now; counting future
+    # hours would push idle_percentage towards 0.
+    if year is not None:
+        if start >= _utcnow():
+            return f"❌ {period_str} is in the future"
+        end = min(end, _utcnow())
+        total_period_hours = (end - start).total_seconds() / 3600
 
     cutoff = start.isoformat()
     end_boundary = end.isoformat()  # BUG-E fix: end used as right-open bound for all SQL
@@ -6391,16 +6487,19 @@ async def generate_monthly_driving_report(
     """
     _log.info(f"[TOOL] generate_monthly_driving_report called with target_month={target_month}")
     effective_car_id = car_id if car_id is not None else CAR_ID
+    # Month boundaries follow USER_TZ: in UTC+8 the UTC month lags until 08:00.
+    now_local = _utcnow().astimezone(USER_TZ)
     if target_month is None:
-        today = _utcnow()
-        first_of_month = datetime(today.year, today.month, 1, tzinfo=timezone.utc)
-        last_month = first_of_month - timedelta(days=1)
-        target_month = last_month.strftime("%Y-%m")
+        target_month = (now_local.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+    else:
+        try:
+            _y, _m = (int(x) for x in target_month.split("-"))
+            target_month = f"{_y}-{_m:02d}"  # "2026-3" and "2026-03" share a cache key
+        except ValueError:
+            pass  # _monthly_driving_report_compute returns the format error
 
-    # OPT-3: cache 24h for historical months, 5min for the current month
-    now_month = _utcnow().strftime("%Y-%m")
-    is_current = (target_month == now_month)
-    cache_ttl = 300 if is_current else 86400
+    # OPT-3: cache 24h for past months, 5min for the current month
+    cache_ttl = 300 if target_month >= now_local.strftime("%Y-%m") else 86400
     return await _cached_result(
         _vkey("monthly_report", effective_car_id, target_month, electricity_price),
         ttl=cache_ttl,
@@ -6470,7 +6569,7 @@ async def _monthly_driving_report_compute(effective_car_id, target_month, electr
             COUNT(id) AS charge_count,
             COALESCE(SUM(charge_energy_added), 0) AS total_kwh,
             COALESCE(SUM(COALESCE(cost, COALESCE(charge_energy_added, 0) * %s)), 0) AS total_cost,
-            COUNT(*) FILTER (WHERE cost IS NULL) AS cost_missing
+            COUNT(*) FILTER (WHERE cost IS NULL AND charge_energy_added > 0) AS cost_missing
         FROM charging_processes
         WHERE car_id = %s AND start_date >= %s AND start_date < %s
           AND end_date IS NOT NULL
@@ -6767,15 +6866,18 @@ async def _daily_quest_compute(effective_car_id, today_str):
     )
 
     trip_count = len(rows)
-    total_distance = sum(float(r["distance"] or 0) for r in rows)
-    # Energy is calculated from ideal range delta, not a direct column
-    total_energy = sum(
-        max(0, (float(r["start_ideal_range_km"] or 0) - float(r["end_ideal_range_km"] or 0)) * _get_car_config(effective_car_id)["kwh_per_km"])
-        for r in rows
-    )
+    # Energy comes from the ideal-range delta; drives missing either end are
+    # left out of both energy and distance.
+    kwh_per_km = _get_car_config(effective_car_id)["kwh_per_km"]
+    energy_rows = [
+        (float(r["distance"] or 0), kwh) for r in rows
+        if (kwh := _drive_kwh(r, kwh_per_km)) is not None
+    ]
+    energy_km = sum(km for km, _ in energy_rows)
+    total_energy = sum(max(0.0, kwh) for _, kwh in energy_rows)
 
     # Compute metrics
-    avg_wh_per_km = (total_energy / total_distance * 1000) if total_distance > 0 else None
+    avg_wh_per_km = (total_energy / energy_km * 1000) if energy_km > 0 else None
     max_trip_km = max((float(r["distance"] or 0) for r in rows), default=0.0)
 
     # Evaluate quest
@@ -7055,7 +7157,14 @@ async def _annual_review_data(effective_car_id: int, year: int) -> dict:
         (TIMEZONE, TIMEZONE, effective_car_id, start_iso, end_iso),
     )
     prev_start = datetime(year - 1, 1, 1, tzinfo=USER_TZ).astimezone(timezone.utc).isoformat()
-    prev_end = datetime(year, 1, 1, tzinfo=USER_TZ).astimezone(timezone.utc).isoformat()
+    if in_progress:
+        # Compare year-to-date with the same span of last year, not all of it.
+        now_local = _utcnow().astimezone(USER_TZ)
+        day = 28 if (now_local.month, now_local.day) == (2, 29) else now_local.day
+        prev_end_local = now_local.replace(year=year - 1, day=day)
+    else:
+        prev_end_local = datetime(year, 1, 1, tzinfo=USER_TZ)
+    prev_end = prev_end_local.astimezone(timezone.utc).isoformat()
     prev = await _query_one_async(
         """
         /* v13:annual_prev */
@@ -7196,6 +7305,7 @@ async def _annual_review_data(effective_car_id: int, year: int) -> dict:
     }
     prev = prev or {}
     comparison = {
+        "basis": "year_to_date" if in_progress else "full_year",
         "km_change_pct": _pct_change(total_km, prev.get("km")),
         "trips_change_pct": _pct_change(total_trips, prev.get("trips")),
         "charge_kwh_change_pct": _pct_change(charge_kwh, prev.get("charge_kwh")),
@@ -8016,10 +8126,8 @@ async def tesla_sleep_quality(
         return f"❌ {e}"
     if date_from_dt >= date_to_dt:
         return "❌ start_date must be before end_date"
-    start_iso = date_from_dt.isoformat()
-    end_iso = date_to_dt.isoformat()
     return await _cached_result(
-        _vkey("sleep_quality", effective_car_id, start_iso, end_iso),
+        _vkey("sleep_quality", effective_car_id, days, start_date, end_date),
         ttl=300,
         fn=lambda: _sleep_quality_compute(effective_car_id, date_from_dt, date_to_dt),
     )
@@ -8034,7 +8142,7 @@ async def _sleep_quality_compute(effective_car_id: int, start: datetime, end: da
         WHERE car_id = %s
           AND (end_date > %s OR end_date IS NULL)
           AND start_date < %s
-        ORDER BY start_date ASC
+        ORDER BY start_date DESC
         {_limit_sql(LIMIT_SLEEP_STATES)}
         """,
         (effective_car_id, start.isoformat(), end.isoformat()),
@@ -8051,11 +8159,22 @@ async def _sleep_quality_compute(effective_car_id: int, start: datetime, end: da
             "note": "No state records found in this window.",
         }, ensure_ascii=False, indent=2)
 
+    capped = LIMIT_SLEEP_STATES > 0 and len(rows) >= LIMIT_SLEEP_STATES
+    if capped:
+        # Only the newest states were read: score just the span they cover.
+        start = max(start, min(
+            dt for dt in (_coerce_dt(r.get("start_date")) for r in rows) if dt is not None))
     stats = _calc_sleep_quality(rows, start, end)
     result = {
         "period": {"start": start.isoformat(), "end": end.isoformat()},
         **stats,
     }
+    if capped:
+        result["capped"] = True
+        result["note"] = (
+            f"Only the newest {LIMIT_SLEEP_STATES} state records were analyzed; "
+            "raise TESLA_LIMIT_SLEEP_STATES to cover the whole window."
+        )
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 
@@ -8154,6 +8273,7 @@ async def _alerts_compute(effective_car_id: int) -> str:
 
     alerts: list[dict] = []
     alerts.extend(_calc_tpms_alerts(pos))
+    pos = _overlay_charge_sample(pos, await _live_charge_sample(effective_car_id))
 
     battery = pos.get("battery_level")
     if battery is not None:
@@ -8711,17 +8831,25 @@ async def _records_book_data(effective_car_id: int, year: int | None) -> dict:
         _query_one_async(
             f"""
             /* v13:records_elevation */
-            SELECT MAX(elevation) AS max_elevation_m,
-                   MIN(elevation) AS min_elevation_m,
-                   (ARRAY_AGG(date ORDER BY elevation DESC)
-                    FILTER (WHERE elevation IS NOT NULL))[1] AS max_elevation_date,
-                   (ARRAY_AGG(date ORDER BY elevation ASC)
-                    FILTER (WHERE elevation IS NOT NULL))[1] AS min_elevation_date
-            FROM positions
-            WHERE car_id = %s {elev_cond}
-              AND elevation BETWEEN -500 AND 6000
+            SELECT hi.elevation AS max_elevation_m, hi.date AS max_elevation_date,
+                   lo.elevation AS min_elevation_m, lo.date AS min_elevation_date
+            FROM (SELECT 1) x
+            LEFT JOIN LATERAL (
+                SELECT elevation, date FROM positions
+                WHERE car_id = %s {elev_cond}
+                  AND elevation BETWEEN -500 AND 6000
+                ORDER BY elevation DESC
+                LIMIT 1
+            ) hi ON true
+            LEFT JOIN LATERAL (
+                SELECT elevation, date FROM positions
+                WHERE car_id = %s {elev_cond}
+                  AND elevation BETWEEN -500 AND 6000
+                ORDER BY elevation ASC
+                LIMIT 1
+            ) lo ON true
             """,
-            (effective_car_id,) + extra,
+            (effective_car_id,) + extra + (effective_car_id,) + extra,
         ),
         _query_one_async(
             f"""
@@ -8868,6 +8996,50 @@ async def _records_book_compute(effective_car_id: int, year: int | None) -> str:
     return json.dumps(data, ensure_ascii=False, indent=2)
 
 
+HARD_EVENT_KMH_PER_S = 10.8  # 3 m/s^2, roughly 0.3 g
+# Samples more than 3 s apart average the peak away, so they need a lower bar.
+HARD_EVENT_SPARSE_KMH_PER_S = 5.4  # 1.5 m/s^2
+
+
+def _hard_speed_events(
+    samples: list[tuple[datetime, float | None]], start_dt: datetime,
+) -> tuple[list[float], list[float]]:
+    """Return (brakes, accels) as minutes since start_dt.
+
+    Judges the rate of change, not the raw difference between neighbours, so the
+    result does not depend on the sampling interval: dense samples are compared
+    over 1-3 s, sparse ones (up to 10 s apart) with their predecessor. An event
+    also needs a change of at least 15 km/h; repeats within 5 s are one event.
+    """
+    pts = [(dt, v) for dt, v in samples if v is not None]
+    brakes: list[float] = []
+    accels: list[float] = []
+    last_event: dict[str, datetime] = {}
+    for i in range(1, len(pts)):
+        cur_dt, cur_v = pts[i]
+        hit_brake = hit_accel = False
+        for j in range(i - 1, -1, -1):
+            gap = (cur_dt - pts[j][0]).total_seconds()
+            if gap > (10 if j == i - 1 else 3):
+                break
+            change = cur_v - pts[j][1]
+            if gap >= 1 and abs(change) >= 15:
+                limit = HARD_EVENT_KMH_PER_S if gap <= 3 else HARD_EVENT_SPARSE_KMH_PER_S
+                hit_brake = hit_brake or change / gap <= -limit
+                hit_accel = hit_accel or change / gap >= limit
+        for kind, out, hit in (
+            ("brake", brakes, hit_brake),
+            ("accel", accels, hit_accel),
+        ):
+            if not hit:
+                continue
+            prev = last_event.get(kind)
+            if prev is None or (cur_dt - prev).total_seconds() > 5:
+                out.append(round((cur_dt - start_dt).total_seconds() / 60.0, 2))
+            last_event[kind] = cur_dt
+    return brakes, accels
+
+
 def _analyze_drive_positions(rows: list[dict], drive: dict, kwh_per_km: float,
                              max_points: int) -> dict:
     """Summarize a drive's position telemetry: profiles, elevation, events."""
@@ -8922,21 +9094,8 @@ def _analyze_drive_positions(rows: list[dict], drive: dict, kwh_per_km: float,
     max_regen = abs(min(powers)) if powers and min(powers) < 0 else 0.0
     regen_count = sum(1 for p in powers if p < -10)
 
-    brakes: list[float] = []
-    accels: list[float] = []
-    for i in range(1, len(parsed)):
-        prev_dt, prev_r = parsed[i - 1]
-        cur_dt, cur_r = parsed[i]
-        dt_s = (cur_dt - prev_dt).total_seconds()
-        if 0 < dt_s <= 10:
-            ps = _num(prev_r.get("speed"))
-            cs = _num(cur_r.get("speed"))
-            if ps is not None and cs is not None:
-                t_min = round((cur_dt - start_dt).total_seconds() / 60.0, 2)
-                if ps - cs >= 15:
-                    brakes.append(t_min)
-                if cs - ps >= 15:
-                    accels.append(t_min)
+    brakes, accels = _hard_speed_events(
+        [(dt, _num(r.get("speed"))) for dt, r in parsed], start_dt)
 
     bat_vals = [_num(r.get("battery_level")) for _, r in parsed
                 if r.get("battery_level") is not None]
@@ -9029,42 +9188,26 @@ async def _drive_detail_data(effective_car_id: int, drive_id: int | None) -> dic
     end_dt = _coerce_dt(meta.get("end_date"))
     start_iso = start_dt.isoformat() if start_dt else None
     end_iso = end_dt.isoformat() if end_dt else None
-    rows = await _query_async(
-        """
-        /* v13:drive_positions */
-        SELECT date, speed, power, elevation, battery_level, inside_temp, outside_temp
-        FROM positions
-        WHERE car_id = %s AND date >= %s AND date <= %s
-        ORDER BY date ASC
-        """,
-        (effective_car_id, start_iso, end_iso),
-    )
-    heater_rows: list[dict] = []
-    try:
-        heater_rows = await _query_async(
-            """
-            /* v13:drive_battery_heater */
-            SELECT date, battery_heater
+
+    async def _fetch_positions(extra_col: str) -> list[dict]:
+        return await _query_async(
+            f"""
+            /* v13:drive_positions */
+            SELECT date, speed, power, elevation, battery_level, inside_temp,
+                   outside_temp{extra_col}
             FROM positions
             WHERE car_id = %s AND date >= %s AND date <= %s
-              AND battery_heater IS NOT NULL
             ORDER BY date ASC
             """,
             (effective_car_id, start_iso, end_iso),
         )
+
+    try:
+        rows = await _fetch_positions(", battery_heater")
     except psycopg2.Error as exc:
-        if getattr(exc, "pgcode", None) not in ("42703", "42P01"):
+        if getattr(exc, "pgcode", None) != "42703":
             raise
-    if heater_rows:
-        hmap = {}
-        for hr in heater_rows:
-            hdt = _coerce_dt(hr.get("date"))
-            if hdt is not None:
-                hmap[hdt] = hr.get("battery_heater")
-        for r in rows:
-            hdt = _coerce_dt(r.get("date"))
-            if hdt in hmap:
-                r["battery_heater"] = hmap[hdt]
+        rows = await _fetch_positions("")  # schema without battery_heater
 
     stats = _analyze_drive_positions(
         rows, meta, _get_car_config(effective_car_id)["kwh_per_km"],
@@ -9571,7 +9714,7 @@ async def _charging_stability_compute(effective_car_id: int, days: int | None) -
                 FROM charges c
                 WHERE c.charging_process_id = ANY(%s)
                   AND c.fast_charger_present IS NOT TRUE
-                ORDER BY c.charging_process_id, c.date ASC
+                ORDER BY c.charging_process_id DESC, c.date ASC
                 {_limit_sql(LIMIT_CHARGING_STABILITY_ROWS)}
                 """,
                 (ids,),
@@ -9595,6 +9738,11 @@ async def _charging_stability_compute(effective_car_id: int, days: int | None) -
     grouped: dict = {}
     for r in sample_rows:
         grouped.setdefault(r.get("charging_process_id"), []).append(r)
+    rows_capped = (LIMIT_CHARGING_STABILITY_ROWS > 0
+                   and len(sample_rows) >= LIMIT_CHARGING_STABILITY_ROWS)
+    if rows_capped and len(grouped) > 1:
+        # Newest sessions come first; the last one was probably cut short.
+        grouped.pop(sample_rows[-1].get("charging_process_id"))
 
     analyzed = []
     for cid, rows in grouped.items():
@@ -9627,6 +9775,12 @@ async def _charging_stability_compute(effective_car_id: int, days: int | None) -
     }
     if len(analyzed) > 20:
         result["capped"] = True
+    if rows_capped:
+        result["capped"] = True
+        result["note"] = (
+            f"Sample limit reached: only the newest {len(analyzed)} sessions were "
+            "analyzed; raise TESLA_LIMIT_CHARGING_STABILITY_ROWS to cover more."
+        )
     if not analyzed:
         result["note"] = (
             "No AC charging sessions with enough per-sample telemetry "
@@ -9902,16 +10056,21 @@ def _aggregate_insight_window(
 
     sessions = 0
     charge_kwh = 0.0
-    recorded_cost = 0.0
+    cost_total = 0.0
+    cost_estimated = False
     for r in charging:
         dt = _coerce_dt(r.get("start_date"))
         if dt is None or not (start <= dt < end):
             continue
         sessions += 1
-        charge_kwh += float(r.get("charge_energy_added") or 0)
-        recorded_cost += float(r.get("cost") or 0)
-    cost_estimated = recorded_cost <= 0 and charge_kwh > 0
-    charge_cost = round(charge_kwh * ELECTRICITY_RATE_RMB, 2) if cost_estimated else round(recorded_cost, 2)
+        kwh = float(r.get("charge_energy_added") or 0)
+        charge_kwh += kwh
+        if r.get("cost") is not None:
+            cost_total += float(r["cost"])
+        elif kwh > 0:
+            cost_total += kwh * ELECTRICITY_RATE_RMB
+            cost_estimated = True
+    charge_cost = round(cost_total, 2)
 
     vampire_events = 0
     drain_total = 0.0
@@ -10037,7 +10196,7 @@ def _calc_period_deltas(current: dict, previous: dict) -> tuple[dict, list[str]]
             )
 
     if len(highlights) < 3 and current.get("cost_estimated") and current.get("charge_kwh", 0) > 0:
-        highlights.append("本期充电费用按默认电价估算（recorded cost 为 0）。")
+        highlights.append("本期部分或全部充电缺少费用记录，已按默认电价估算。")
 
     if len(highlights) < 3 and deltas["vampire_events"]["current"] > 0:
         highlights.append(
@@ -10301,6 +10460,12 @@ async def _parking_status_compute(effective_car_id: int) -> str:
         """,
         (effective_car_id,),
     )
+    if active_charge:
+        sample = await _live_charge_sample(effective_car_id)
+        latest_pos = _overlay_charge_sample(latest_pos, sample)
+        if sample and sample.get("charge_energy_added") is not None:
+            active_charge = {
+                **active_charge, "charge_energy_added": sample["charge_energy_added"]}
     state_row = await _query_one_async(
         """
         /* v13:parking_state */
@@ -10360,12 +10525,13 @@ async def _fleet_car_stats(car: dict, cutoff: datetime, end: datetime) -> dict:
         /* v13:fleet_period_charging */
         SELECT COUNT(*) AS sessions,
                COALESCE(SUM(charge_energy_added), 0) AS charge_kwh,
-               COALESCE(SUM(cost), 0) AS charge_cost
+               COALESCE(SUM(COALESCE(cost, COALESCE(charge_energy_added, 0) * %s)), 0) AS charge_cost,
+               COUNT(*) FILTER (WHERE cost IS NULL AND charge_energy_added > 0) AS cost_missing
         FROM charging_processes
         WHERE car_id = %s AND end_date IS NOT NULL
           AND start_date >= %s AND start_date < %s
         """,
-        (cid, cutoff_iso, end_iso),
+        (ELECTRICITY_RATE_RMB, cid, cutoff_iso, end_iso),
     )
     lt_rows = await _query_async(
         """
@@ -10376,15 +10542,16 @@ async def _fleet_car_stats(car: dict, cutoff: datetime, end: datetime) -> dict:
                 WHERE car_id = %s) AS charge_sessions,
                (SELECT COALESCE(SUM(charge_energy_added), 0) FROM charging_processes
                 WHERE car_id = %s) AS charge_kwh,
-               (SELECT COALESCE(SUM(cost), 0) FROM charging_processes
+               (SELECT COALESCE(SUM(COALESCE(cost, COALESCE(charge_energy_added, 0) * %s)), 0)
+                FROM charging_processes
                 WHERE car_id = %s) AS charge_cost
         """,
-        (cid, cid, cid, cid),
+        (cid, cid, cid, ELECTRICITY_RATE_RMB, cid),
     )
     pos_rows = await _query_async(
         """
         /* v13:fleet_latest_pos */
-        SELECT battery_level, ideal_battery_range_km
+        SELECT date, battery_level, ideal_battery_range_km
         FROM positions
         WHERE car_id = %s
         ORDER BY id DESC LIMIT 1
@@ -10396,6 +10563,8 @@ async def _fleet_car_stats(car: dict, cutoff: datetime, end: datetime) -> dict:
     pc_row = pc_rows[0] if pc_rows else {}
     lt_row = lt_rows[0] if lt_rows else {}
     pos_row = pos_rows[0] if pos_rows else None
+    if pos_row:
+        pos_row = _overlay_charge_sample(pos_row, await _live_charge_sample(cid))
 
     km = float(pd_row.get("km") or 0)
     valid_km = float(pd_row.get("valid_km") or 0)
@@ -10437,6 +10606,7 @@ async def _fleet_car_stats(car: dict, cutoff: datetime, end: datetime) -> dict:
             "charge_sessions": int(pc_row.get("sessions") or 0),
             "charge_kwh": round(float(pc_row.get("charge_kwh") or 0), 2),
             "charge_cost": round(charge_cost, 2),
+            "cost_estimated": bool(pc_row.get("cost_missing")),
             "cost_per_km": cost_per_km,
         },
         "lifetime": {
@@ -10892,7 +11062,7 @@ async def tesla_charging_cost_report(
     start_iso = date_from_dt.isoformat()
     end_iso = date_to_dt.isoformat()
     return await _cached_result(
-        _vkey("charging_cost_report", effective_car_id, start_iso, end_iso,
+        _vkey("charging_cost_report", effective_car_id, days, start_date, end_date,
               electricity_price, peak_price, off_peak_price, peak_hours,
               location_rates_json or ""),
         ttl=900,
@@ -11118,7 +11288,7 @@ async def _trip_stitch_compute(
         LEFT JOIN addresses ea ON d.end_address_id = ea.id
         WHERE d.car_id = %s AND d.end_date IS NOT NULL
           AND d.start_date >= %s AND d.start_date < %s
-        ORDER BY d.start_date ASC
+        ORDER BY d.start_date DESC
         {_limit_sql(LIMIT_TRIP_STITCH)}
         """,
         (effective_car_id, cutoff, end),
@@ -11172,25 +11342,29 @@ async def _monthly_card_data(effective_car_id: int, year: int, month: int) -> di
                COALESCE(SUM(distance), 0) AS total_km,
                COALESCE(SUM(duration_min), 0) AS total_min,
                COALESCE(MAX(speed_max), 0) AS max_speed_kmh,
-               COALESCE(SUM(GREATEST(start_ideal_range_km - end_ideal_range_km, 0) * %s)
+               COALESCE(SUM(start_ideal_range_km - end_ideal_range_km)
                         FILTER (WHERE start_ideal_range_km IS NOT NULL
-                                  AND end_ideal_range_km IS NOT NULL), 0) AS est_kwh
+                                  AND end_ideal_range_km IS NOT NULL), 0) AS range_delta,
+               COALESCE(SUM(distance)
+                        FILTER (WHERE start_ideal_range_km IS NOT NULL
+                                  AND end_ideal_range_km IS NOT NULL), 0) AS valid_km
         FROM drives
         WHERE car_id = %s AND start_date >= %s AND start_date < %s
         """,
-        (kwh_per_km, effective_car_id, start_iso, end_iso),
+        (effective_car_id, start_iso, end_iso),
     )
     charge_rows = await _query_async(
         """
         /* v13:monthly_card_charging */
         SELECT COUNT(*) AS charge_count,
                COALESCE(SUM(charge_energy_added), 0) AS total_kwh,
-               COALESCE(SUM(cost), 0) AS total_cost
+               COALESCE(SUM(COALESCE(cost, COALESCE(charge_energy_added, 0) * %s)), 0) AS total_cost,
+               COUNT(*) FILTER (WHERE cost IS NULL AND charge_energy_added > 0) AS cost_missing
         FROM charging_processes
         WHERE car_id = %s AND end_date IS NOT NULL
           AND start_date >= %s AND start_date < %s
         """,
-        (effective_car_id, start_iso, end_iso),
+        (ELECTRICITY_RATE_RMB, effective_car_id, start_iso, end_iso),
     )
     vampire_rows = await _query_async(
         f"""
@@ -11218,17 +11392,18 @@ async def _monthly_card_data(effective_car_id: int, year: int, month: int) -> di
     total_km = float(drive_r.get("total_km") or 0)
     total_min = float(drive_r.get("total_min") or 0)
     max_speed = float(drive_r.get("max_speed_kmh") or 0)
-    est_kwh = float(drive_r.get("est_kwh") or 0)
+    valid_km = float(drive_r.get("valid_km") or 0)
+    drive_kwh = max(float(drive_r.get("range_delta") or 0), 0.0) * kwh_per_km
     charge_count = int(charge_r.get("charge_count") or 0)
     total_kwh = float(charge_r.get("total_kwh") or 0)
     total_cost = float(charge_r.get("total_cost") or 0)
 
     kwh_estimated = False
     if total_kwh == 0 and total_km > 0:
-        total_kwh = est_kwh if kwh_per_km > 0 else 0.0
+        total_kwh = drive_kwh
         kwh_estimated = True
-    cost_estimated = False
-    if total_cost == 0 and total_kwh > 0:
+    cost_estimated = bool(charge_r.get("cost_missing"))
+    if kwh_estimated and total_cost == 0 and total_kwh > 0:
         total_cost = round(total_kwh * ELECTRICITY_RATE_RMB, 2)
         cost_estimated = True
 
@@ -11241,10 +11416,14 @@ async def _monthly_card_data(effective_car_id: int, year: int, month: int) -> di
             "note": f"No driving or charging data recorded in {label}.",
         }
 
-    wh_per_km = (
-        round(total_kwh * 1000 / total_km, 1)
-        if total_km > 0 and total_kwh > 0 else None
-    )
+    # Same basis as generate_monthly_driving_report: consumption while driving,
+    # falling back to charged energy only when range telemetry is missing.
+    if drive_kwh > 0 and valid_km > 0:
+        wh_per_km = round(drive_kwh * 1000 / valid_km, 1)
+    elif total_km > 0 and total_kwh > 0:
+        wh_per_km = round(total_kwh * 1000 / total_km, 1)
+    else:
+        wh_per_km = None
     vampire_penalty = 0
     if vampire_rows:
         total_drain = sum(float(r.get("drain") or 0) for r in vampire_rows)
@@ -11382,7 +11561,7 @@ def _share_card_content(
     if card_type == "monthly":
         label = data.get("label") or f"{data.get('year')}-{int(data.get('month') or 1):02d}"
         eff_text = (
-            _format_efficiency(float(data.get("kwh") or 0), float(data.get("km") or 0))
+            _format_efficiency(float(data["wh_per_km"]) / 1000.0, 1.0)
             if data.get("wh_per_km") is not None else "N/A"
         )
         score_text = f"{data.get('score')}/100" if data.get("score") is not None else "数据不足"
@@ -11966,6 +12145,7 @@ async def tesla_trip_feasibility(
     )
     if not pos:
         return "❌ 没有可用的车辆位置和电量数据。"
+    pos = _overlay_charge_sample(pos, await _live_charge_sample(cid))
     dest = await _resolve_destination(destination, cid)
     if dest is None:
         return f"❌ 找不到目的地「{destination}」，请换一个更完整的地名。"

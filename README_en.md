@@ -378,7 +378,7 @@ services:
       # - TESLA_LIMIT_DRIVE_DETAIL_POINTS=200      # tesla_drive_detail downsampled points
       # - TESLA_LIMIT_CURVE_ROWS=2000              # tesla_charging_curve sample rows
       # - TESLA_LIMIT_SLEEP_STATES=2000            # tesla_sleep_quality state rows
-      # - TESLA_LIMIT_CHARGING_STABILITY_ROWS=5000 # tesla_charging_stability sample rows
+      # - TESLA_LIMIT_CHARGING_STABILITY_ROWS=30000 # tesla_charging_stability sample rows
       # - TESLA_LIMIT_ROUTE_DRIVES=1000            # tesla_route_compare drive rows
       # - TESLA_LIMIT_TRIP_STITCH=1000             # tesla_trip_stitch input drives
       # - TESLA_LIMIT_LIFE_DRIVES=50000            # drives read by the achievement wall and similar tools
