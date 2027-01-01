@@ -23,6 +23,8 @@
 > **v1.4.0 更新（2026-12-19）**：天气功能默认接入**免费 Open-Meteo**（无需 API Key 即可使用 `tesla_weather`、`tesla_efficiency_by_weather`、行程与掉电天气展示）；仍支持配置和风天气；新增 `WEATHER_PROVIDER=auto|open-meteo|qweather|off`。
 >
 > **v1.5.0 更新（2026-12-19）**：新增只读数据质量诊断工具 `tesla_data_quality`；修复年度回顾缺失费用估算、充电详情查询性能、月度报告能耗口径、多条未结束充电告警漏报，并为记录簿补充日期。
+>
+> **v1.5.1 更新（2027-01-01）**：新增 9 个车主工具（到达电量预测、能耗拆解、快充站红黑榜、成就墙、轨迹海报等）、6 个提示模板和对话内图表；修复缓存、费用、时区与统计口径问题。
 
 ### 🆕 新增 19 个工具
 
@@ -47,7 +49,7 @@
 ### 🔄 部署
 
 ```bash
-docker pull ghcr.io/6547709/teslamate-mcp:1.5.0   # 或 :latest
+docker pull ghcr.io/6547709/teslamate-mcp:1.5.1   # 或 :latest
 ```
 
 ---
