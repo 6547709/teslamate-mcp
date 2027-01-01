@@ -1891,7 +1891,7 @@ async def _cached_result(key: str, ttl: int, fn) -> str:
 
     Single-flight: if multiple coroutines hit a cold key simultaneously, only
     one `fn()` runs; every caller awaits the same task and shares its result.
-    The work runs in its own task behind a shield, so one cancelled caller
+    BUG-G: the work runs in its own task behind a shield, so one cancelled caller
     (e.g. a dropped HTTP client) neither aborts it nor fails the other callers.
     """
     loop = asyncio.get_running_loop()
