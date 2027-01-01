@@ -290,7 +290,7 @@ services:
       # - TESLA_LIMIT_DRIVE_DETAIL_POINTS=200      # tesla_drive_detail 降采样点数上限
       # - TESLA_LIMIT_CURVE_ROWS=2000              # tesla_charging_curve 充电采样行上限
       # - TESLA_LIMIT_SLEEP_STATES=2000            # tesla_sleep_quality 状态行上限
-      # - TESLA_LIMIT_CHARGING_STABILITY_ROWS=5000 # tesla_charging_stability 采样行上限
+      # - TESLA_LIMIT_CHARGING_STABILITY_ROWS=30000 # tesla_charging_stability 采样行上限
       # - TESLA_LIMIT_ROUTE_DRIVES=1000            # tesla_route_compare 行程行上限
       # - TESLA_LIMIT_TRIP_STITCH=1000             # tesla_trip_stitch 输入行程上限
       # - TESLA_ALERT_LOW_BATTERY_PCT=15           # tesla_alerts 低电量阈值(%)
