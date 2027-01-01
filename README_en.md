@@ -8,7 +8,78 @@ A Model Context Protocol (MCP) server providing Tesla vehicle analytics through 
 
 ---
 
-## ✨ What's New in v1.3.0 — Mytess-Inspired Insights & Sharing
+## ✨ What's New
+
+| Version | Date | Tools | Highlights |
+|---------|------|-------|------------|
+| [v1.5.1](#v151) | 2027-01-01 | 58 → **67** | 9 owner tools, 6 prompt templates, in-chat charts, plus performance and metric fixes |
+| [v1.5.0](#v150) | 2026-12-19 | 57 → **58** | Data quality audit, plus cost and efficiency fixes |
+| [v1.4.0 and earlier](#v130) | 2026-12-19 | 38 → **57** | Free weather, 19 insight and sharing tools |
+
+None of these releases change the database. Pull the new image to upgrade:
+
+```bash
+docker pull ghcr.io/6547709/teslamate-mcp:1.5.1   # or :latest
+```
+
+See [CHANGELOG.md](CHANGELOG.md) for the full notes of each version.
+
+<a id="v151"></a>
+
+### 🚀 v1.5.1 (2027-01-01)
+
+**9 new tools.** No need to remember the names, just ask:
+
+| Ask something like | What you get | Tool |
+|------|------|------|
+| "Do I have enough charge to drive to West Lake now?" | Predicted arrival battery and a suggested departure charge | `tesla_trip_feasibility` |
+| "Why did my last drive use so much?" | Comparison with the same route, split into temperature, speed, elevation and more | `tesla_energy_breakdown` |
+| "Rank the fast chargers I've used" | Power at equal battery level, plus price per kWh | `tesla_charger_ranking` |
+| "Did recent software updates raise my consumption?" | Consumption before and after updates at matching temperatures | `tesla_update_impact` |
+| "Make a report for selling my car" | One-page condition report, without VIN, addresses or trips | `generate_sale_report` |
+| "Show my achievement wall" | 36 badges with rarity, unlock date and progress | `tesla_achievement_wall` |
+| "Make this year's track poster" | Glowing PNG poster, hiding the area around your two most visited places | `generate_track_poster` |
+| "Write a sarcastic diary entry from my car" | A diary in the car's voice: tsundere, sarcastic or butler | `get_car_diary_material` |
+| "Let's play guess my car" | A quiz built from your real data | `generate_car_trivia` |
+
+**6 new prompt templates**: daily briefing, road trip check, weekly review, car diary, car quiz and "why did this drive use so much". Your client needs to support MCP prompts.
+
+**New in-chat charts**: the heatmap, charging curve, achievement wall and charger ranking can appear as interactive charts. Your client needs to support MCP Apps; others still get text.
+
+**Main fixes and improvements**
+
+- **Faster**: repeated calls to several history tools now hit the cache; `tesla_location_history` and `tesla_records_book` run lighter queries
+- **More accurate costs**: when only some charges lack a cost, each is estimated instead of lowering the total; a recorded 0 stays free
+- **Fresher data while charging**: battery level, range and added energy come from the newest charging sample
+- **One timezone**: weather dates, the default report month, driving-score months and weekly efficiency all use `TIMEZONE`
+- **Fairer metrics**: hard braking and acceleration are judged by rate of change; an in-progress annual review compares with the same span of last year
+- **More reliable**: the geocode cache is no longer wiped on exit; stdio mode logs to stderr so logs can't corrupt the MCP stream
+
+**Configuration**: new optional `TESLA_LIMIT_LIFE_DRIVES`, `TESLA_LIMIT_ENERGY_SAMPLES` and `TESLA_LIMIT_POSTER_POINTS`; `TESLA_LIMIT_CHARGING_STABILITY_ROWS` now defaults to 30000 (was 5000). Everything works without setting them.
+
+<a id="v150"></a>
+
+### 🩺 v1.5.0 (2026-12-19)
+
+**1 new tool**
+
+| Ask something like | What you get | Tool |
+|------|------|------|
+| "Check my TeslaMate data for problems" | Unclosed charges and drives, missing costs (with estimated impact), samples, range and addresses, and data freshness | `tesla_data_quality` |
+
+**Main fixes and improvements**
+
+- `tesla_annual_review`: missing charge costs are estimated from your electricity rate and flagged with `cost_estimated`
+- `get_charging_vintage_data`: optimized query, noticeably faster on the first call
+- `generate_monthly_driving_report`: average efficiency matches the annual review, and missing charge costs are estimated
+- `tesla_alerts`: checks every unclosed charge, not just the latest
+- `tesla_records_book`: runs queries concurrently and adds dates or charge IDs to elevation, temperature and charging records
+
+---
+
+<a id="v130"></a>
+
+## v1.3.0 – v1.4.0 — Mytess-Inspired Insights & Sharing
 
 > **0 database changes**. Tool count 38 → **57**, all read-only queries. `git pull` or pull the new image to upgrade — no migration or downtime.
 >
@@ -21,10 +92,6 @@ A Model Context Protocol (MCP) server providing Tesla vehicle analytics through 
 > **v1.3.4 patch (2026-12-19)**: fixed `tesla_monthly_summary` failing with a parameter-formatting error because its vampire CTE template was not expanded; `tesla_savings` now scopes "this month" to the `TIMEZONE` local calendar month; `get_charging_vintage_data` now returns the session ID when an explicit `charge_id` is supplied.
 >
 > **v1.4.0 update (2026-12-19)**: weather now defaults to **free Open-Meteo** — `tesla_weather`, `tesla_efficiency_by_weather`, and trip/vampire weather display work with no API key. QWeather is still supported; `WEATHER_PROVIDER=auto|open-meteo|qweather|off` selects the provider.
->
-> **v1.5.0 update (2026-12-19)**: adds read-only data quality audit `tesla_data_quality`; fixes annual review missing-cost estimates, charging detail query performance, monthly report efficiency basis, alerts missing multiple unclosed charges, and record book dates.
->
-> **v1.5.1 update (2027-01-01)**: adds 9 owner tools (arrival battery prediction, energy breakdown, charger ranking, achievement wall, track poster and more), 6 prompt templates and in-chat charts; fixes caching, cost, timezone and metric issues.
 
 ### 🆕 19 new tools
 
@@ -46,15 +113,9 @@ A Model Context Protocol (MCP) server providing Tesla vehicle analytics through 
 - Base environment upgrade: Python ≥3.11, Docker base image `python:3.13-slim` with pip upgrade, dependency floors raised to `fastmcp>=4.2.10`, `httpx>=0.29.0`, `psycopg2-binary>=2.9.13`, `cryptography>=51.0.1`, GitHub Actions upgraded to latest major versions
 - New `TESLA_LIMIT_*` row caps and `TESLA_ALERT_*` / `TESLA_SLEEP_GOOD_RATIO` thresholds (see config example below)
 
-### 🔄 Deploy
-
-```bash
-docker pull ghcr.io/6547709/teslamate-mcp:1.5.1   # or :latest
-```
-
 ---
 
-## v1.2.5 — Correctness + Performance Patch (previous release)
+## v1.2.5 — Correctness + Performance Patch
 
 > **0 database changes**. Fixes **7 HIGH-severity bugs** (data errors, unit mistakes, DST drift, cancellation deadlock), ships **6 performance optimizations** (async, parallel, cache, client reuse, debounced writes), and **5 consistency cleanups**. All changes are read-only SELECT text optimizations or Python logic improvements — **`git pull` to upgrade, no migration or downtime**. New `test_bugfixes.py` covers 19 groups / 36+ assertions, all passing.
 
@@ -241,7 +302,7 @@ Multi-arch image: **linux/amd64 + linux/arm64**. Full list in [CHANGELOG.md](CHA
 | `tesla_trip_stitch` | Stitch drives separated by short stops into multi-leg trips |
 | `tesla_city_footprint` | Cities/provinces/countries visited ("lit up" footprint) |
 
-### 🚀 Trip Decisions & Fun (new)
+### 🚀 Trip Decisions & Fun (new in v1.5.1)
 
 | Tool | Description |
 |------|-------------|
